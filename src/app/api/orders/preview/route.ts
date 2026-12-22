@@ -1,0 +1,15 @@
+import { z } from "zod";
+import { previewOrder } from "@/lib/commerce";
+import { withUser } from "@/lib/api-handler";
+import { readJson } from "@/lib/http";
+
+export const runtime = "nodejs";
+
+const previewSchema = z.object({
+  budgetLimit: z.number().int().min(0).optional(),
+});
+
+export const POST = withUser(async (request, user) => {
+  const input = await readJson(request, previewSchema);
+  return Response.json(await previewOrder(user, input.budgetLimit));
+});

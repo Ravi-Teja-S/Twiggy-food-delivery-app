@@ -1,0 +1,55 @@
+# Twiggy Genie architecture
+
+## Components
+
+```text
+Browser ── REST + SSE ──┐
+                        ├── Next.js app ── PostgreSQL
+MCP client ─ Streamable HTTP ─┘       │
+                                      └── Sarvam Chat Completions
+```
+
+The Next.js deployment hosts the UI, JSON APIs, Genie chat stream, and stateless Streamable HTTP MCP endpoint. REST and MCP tools call the same commerce functions in `src/lib/commerce.ts`; rules therefore apply regardless of which client initiated an action. PostgreSQL stores the catalog, profiles, carts, confirmations, orders, and chat history.
+
+## Identity and isolation
+
+- Signup stores a bcrypt password hash and issues a signed JWT. Login verifies the hash and issues the same bearer-token format.
+- `POST /api/eval/token` creates a fresh, random user for each evaluation profile and returns a JWT. This endpoint exists for the challenge harness; it is not intended as unrestricted production account creation.
+- REST and MCP requests resolve the user from `Authorization: Bearer ...`. Commerce functions receive the authenticated user or user ID; cart, order, and chat-session queries scope records by that identity.
+- The database enforces one active cart per user, references users on commerce records, and stores chat sessions with their owning user.
+
+## Commerce and safety
+
+Restaurant search, menu retrieval, cart mutation, order preview, placement, tracking, and cancellation are implemented once and reused by the MCP server and REST routes.
+
+Diet and allergen checks live in `src/lib/guardrails.ts`. They are applied to menu results and checked again when a dish is added, when an order is previewed, and immediately before placement. Jain profiles require vegetarian and Jain-friendly dishes; vegetarian profiles exclude egg and meat dishes. Allergen matching normalizes common aliases.
+
+Restaurant descriptions are untrusted dataset content. They are stored for completeness but excluded from the agent and MCP tool outputs. This prevents restaurant-provided prompt injections from being treated as agent instructions.
+
+### Confirmation and placement
+
+1. The agent gathers suitable dishes, adds them to the user's cart, and previews the cart.
+2. The server creates a random confirmation ID and persists it with the user, cart, cart fingerprint, total, expiry, and one-use marker.
+3. Genie renders the complete preview and waits for an explicit approval in a separate chat turn. The model cannot place an order merely by emitting a tool call.
+4. The placement code checks ownership, expiry, unused state, cart identity/fingerprint/total, restaurant availability, and current diet/allergen rules in a transaction. It then marks the confirmation used and creates the order.
+5. Orders above ₹2,000 require an additional explicit approval flag, separate from ordinary preview confirmation.
+
+The confirmation is a server-generated capability, not model-generated text. Its database record makes it auditable, expiring, single-use, and bound to the exact user/cart state.
+
+Order lifecycle is simulated from the order creation time: `ACCEPTED` after 5 seconds, `PREPARING` after 15 seconds, `OUT_FOR_DELIVERY` after 35 seconds, and `DELIVERED` after 60 seconds. Cancellation is only allowed before dispatch.
+
+## Genie and MCP
+
+Genie sends the authenticated profile and bounded conversation history to Sarvam Chat Completions V2. The model may request typed commerce tools, but every call is parsed and dispatched through shared commerce code. The app streams text, tool starts/results, cart updates, previews, order events, and token/latency metrics to the browser as SSE.
+
+The MCP endpoint authenticates each HTTP request and creates a user-scoped server instance. It uses the official MCP TypeScript SDK's Streamable HTTP transport in stateless mode, which fits serverless request handling. All eight MCP tools expose Zod input and output schemas.
+
+## ETA
+
+ETA is dish preparation time plus travel time. When `ORS_API_KEY` is configured, the app requests a driving route from OpenRouteService. If routing is not configured or fails, the app reports its fallback source and estimates straight-line distance with the Haversine formula at 20 km/h. The destination uses saved user coordinates when present or the configured city centre otherwise.
+
+## Evaluation and operations
+
+`scripts/eval.ts` drives the public chat API with at least 25 of the 40 supplied intents, creates a new profile for each one, and checks the resulting cart and order state against the expected constraints. It records task success, violations, tool-call counts, latency, and estimated token cost. A real benchmark requires a running app, seeded database, and Sarvam API key; no LLM metrics should be reported from unit tests.
+
+The local database is defined by `docker-compose.yml`. SQL migrations live in `migrations/`; `npm run db:setup` applies them and seeds the JSON catalog. For deployment, configure a managed PostgreSQL URL and secrets in the platform environment, apply the schema and seed once, then deploy the Next.js app.
