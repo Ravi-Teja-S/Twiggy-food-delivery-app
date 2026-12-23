@@ -67,6 +67,8 @@ Tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_or
 - Diet and allergen rules are enforced in commerce code when reading menus, adding dishes, previewing, and placing orders—not only in the model prompt.
 - Catalog descriptions are untrusted and omitted from agent/MCP tool results to prevent embedded instructions from reaching the model.
 - The agent presents the cart, total, and ETA and waits for explicit user approval; a separate server-side confirmation route performs placement.
+- The Twiggy home feed uses the signed-in profile's city, diet, and allergens. Budget is a soft recommendation preference; category shelves use clear dish-name keyword matches, and “Today’s picks” are not promotions or discounts. Dish cards use the supplied image map by base dish name and omit unavailable or unmapped images instead of showing emoji placeholders.
+- Genie appears in a movable chat window with a live activity timeline. Web checkout requires an Order Review and explicit approval; UPI/Card are simulated without collecting payment details, while Cash on Delivery is marked due on delivery. No real payment is processed, and the MCP order tools remain unchanged.
 - Users can only read or modify their own cart, confirmation, chat, and orders. Restaurants marked closed or outside their opening hours cannot accept orders.
 - ETA is prep time plus travel time. OpenRouteService is optional; the fallback uses user coordinates or the configured city centre and a 20 km/h straight-line estimate.
 - Order status is simulated from elapsed time: `PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`. Orders can be cancelled before dispatch.

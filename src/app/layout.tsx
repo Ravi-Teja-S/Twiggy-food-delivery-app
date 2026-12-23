@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Twiggy Genie",
-  description: "Order safely from Twiggy using natural language or MCP.",
+  title: "Twiggy",
+  description: "Discover and order food with Genie, Twiggy's personal assistant.",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

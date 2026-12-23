@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { parseExplicitBudget, shouldAskClarifyingQuestion } from "@/lib/agent";
+import {
+  formatDishRecommendations,
+  parseExplicitBudget,
+  shouldAskClarifyingQuestion,
+} from "@/lib/agent";
 
 describe("Genie request parsing", () => {
   it("extracts explicit rupee and natural-language budgets", () => {
@@ -17,5 +21,27 @@ describe("Genie request parsing", () => {
     expect(shouldAskClarifyingQuestion("make it two", true)).toBe(true);
     expect(shouldAskClarifyingQuestion("make it two", false)).toBe(false);
     expect(shouldAskClarifyingQuestion("spicy dosa under 300", true)).toBe(false);
+  });
+
+  it("returns safe dish options within an explicit budget when the model gives no final reply", () => {
+    const options = formatDishRecommendations(
+      [
+        { id: "1", name: "Paneer Bowl", restaurantName: "Healthy House", price: 250, rating: 4.2, etaMinutes: 25 },
+        { id: "2", name: "Veg Thali", restaurantName: "Meal House", price: 320, rating: 4.8, etaMinutes: 20 },
+      ],
+      500,
+      300,
+    );
+
+    expect(options).toContain("Paneer Bowl");
+    expect(options).not.toContain("Veg Thali");
+  });
+
+  it("returns no recommendation when no safe menu result fits the requested budget", () => {
+    expect(formatDishRecommendations(
+      [{ id: "1", name: "Veg Thali", restaurantName: "Meal House", price: 320, rating: 4.8, etaMinutes: 20 }],
+      500,
+      300,
+    )).toBeUndefined();
   });
 });

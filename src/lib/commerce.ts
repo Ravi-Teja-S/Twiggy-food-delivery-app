@@ -218,6 +218,7 @@ export async function searchRestaurants(
   input: {
     city?: string | undefined;
     cuisine?: string | undefined;
+    query?: string | undefined;
     vegetarian?: boolean | undefined;
     maxPrice?: number | undefined;
     minRating?: number | undefined;
@@ -237,8 +238,20 @@ export async function searchRestaurants(
          SELECT 1 FROM dishes d
          WHERE d.restaurant_id = r.id AND d.price <= $4
        ))
+       AND ($5::text IS NULL OR position($5 in lower(r.name)) > 0
+         OR position($5 in lower(r.cuisine)) > 0
+         OR EXISTS (
+           SELECT 1 FROM dishes d
+           WHERE d.restaurant_id = r.id AND position($5 in lower(d.name)) > 0
+         ))
      ORDER BY r.rating DESC, r.id`,
-    [city, input.cuisine ?? null, input.minRating ?? null, input.maxPrice ?? null],
+    [
+      city,
+      input.cuisine ?? null,
+      input.minRating ?? null,
+      input.maxPrice ?? null,
+      input.query?.trim().toLowerCase() || null,
+    ],
   );
   const restaurants = restaurantResult.rows
     .map(mapRestaurant)
@@ -248,18 +261,23 @@ export async function searchRestaurants(
   }
 
   const dishesResult = await query<DishRow>(
-    `SELECT id, restaurant_id, name, veg_type, jain_friendly, spice_level,
-            allergens, price, prep_minutes, rating
-     FROM dishes
-     WHERE restaurant_id = ANY($1::text[])
-       AND ($2::integer IS NULL OR price <= $2)
-       AND ($3::boolean IS NULL OR ($3 = true AND veg_type = 'veg') OR $3 = false)
-       AND ($4::boolean IS NULL OR ($4 = true AND spice_level >= 3) OR $4 = false)`,
+    `SELECT d.id, d.restaurant_id, d.name, d.veg_type, d.jain_friendly, d.spice_level,
+            d.allergens, d.price, d.prep_minutes, d.rating
+     FROM dishes d
+     JOIN restaurants r ON r.id = d.restaurant_id
+     WHERE d.restaurant_id = ANY($1::text[])
+       AND ($2::integer IS NULL OR d.price <= $2)
+       AND ($3::boolean IS NULL OR ($3 = true AND d.veg_type = 'veg') OR $3 = false)
+       AND ($4::boolean IS NULL OR ($4 = true AND d.spice_level >= 3) OR $4 = false)
+       AND ($5::text IS NULL OR position($5 in lower(r.name)) > 0
+         OR position($5 in lower(r.cuisine)) > 0
+         OR position($5 in lower(d.name)) > 0)`,
     [
       restaurants.map((restaurant) => restaurant.id),
       input.maxPrice ?? profile.budget,
       input.vegetarian ?? (profile.diet === "veg" || profile.diet === "jain"),
       input.spicy ?? null,
+      input.query?.trim().toLowerCase() || null,
     ],
   );
   const dishesByRestaurant = new Map<string, Dish[]>();
