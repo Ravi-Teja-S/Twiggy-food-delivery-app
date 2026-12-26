@@ -1,14 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { queryMock, hashMock, tokenMock } = vi.hoisted(() => ({
+const { queryMock, hashMock, credentialMock, digestMock, transactionMock, clientQueryMock } = vi.hoisted(() => ({
   queryMock: vi.fn(),
   hashMock: vi.fn(),
-  tokenMock: vi.fn(),
+  credentialMock: vi.fn(),
+  digestMock: vi.fn(),
+  transactionMock: vi.fn(),
+  clientQueryMock: vi.fn(),
 }));
 
 vi.mock("bcryptjs", () => ({ default: { hash: hashMock } }));
-vi.mock("@/lib/auth", () => ({ createAccessToken: tokenMock }));
-vi.mock("@/lib/db", () => ({ query: queryMock }));
+vi.mock("@/lib/auth", () => ({ createOpaqueCredential: credentialMock, credentialDigest: digestMock }));
+vi.mock("@/lib/db", () => ({ inTransaction: transactionMock }));
 
 import { POST } from "@/app/api/eval/token/route";
 
@@ -16,7 +19,10 @@ describe("evaluation token endpoint", () => {
   beforeEach(() => {
     queryMock.mockResolvedValue({ rows: [] });
     hashMock.mockResolvedValue("hashed-random-password");
-    tokenMock.mockResolvedValue("test-bearer-token");
+    credentialMock.mockReturnValue("test-bearer-token");
+    digestMock.mockReturnValue("credential-digest");
+    clientQueryMock.mockResolvedValue({ rows: [] });
+    transactionMock.mockImplementation((action) => action({ query: clientQueryMock }));
   });
 
   it("publicly creates a profile user and returns its MCP bearer token", async () => {
@@ -35,8 +41,8 @@ describe("evaluation token endpoint", () => {
 
     expect(response.status).toBe(201);
     await expect(response.json()).resolves.toEqual({ token: "test-bearer-token" });
-    expect(queryMock).toHaveBeenCalledOnce();
-    expect(queryMock.mock.calls[0]?.[1]).toEqual([
+    expect(clientQueryMock).toHaveBeenCalledTimes(2);
+    expect(clientQueryMock.mock.calls[0]?.[1]).toEqual([
       expect.any(String),
       expect.stringMatching(/^eval\+[0-9a-f-]+@twiggy\.test$/),
       "hashed-random-password",
@@ -46,9 +52,6 @@ describe("evaluation token endpoint", () => {
       500,
     ]);
     expect(hashMock).toHaveBeenCalledOnce();
-    expect(tokenMock).toHaveBeenCalledWith({
-      id: expect.any(String),
-      email: expect.stringMatching(/^eval\+[0-9a-f-]+@twiggy\.test$/),
-    });
+    expect(clientQueryMock.mock.calls[1]?.[1]).toEqual([expect.any(String), "credential-digest"]);
   });
 });
