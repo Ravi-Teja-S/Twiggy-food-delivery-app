@@ -543,8 +543,12 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     };
   }, [mobileMenuOpen]);
 
-  const protectedFetch = useCallback(async (url: string, init?: RequestInit) => {
-    const response = await fetch(url, { ...init, signal: requests.signal });
+  const expectedDiner = useRef<string | null>(null);
+  const protectedFetch = useCallback(async (url: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    if (expectedDiner.current) headers.set("X-Twiggy-Diner", expectedDiner.current);
+    if (init.body) headers.set("Content-Type", "application/json");
+    const response = await fetch(url, { ...init, headers, signal: requests.signal });
     if (response.status === 401 && !requests.signal.aborted) {
       requests.abort();
       setLoginRequired(true);
@@ -554,11 +558,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
 
   const api = useCallback(
     async <T,>(url: string, init: RequestInit = {}): Promise<T> => {
-      const headers = new Headers(init.headers);
-      if (init.body) {
-        headers.set("Content-Type", "application/json");
-      }
-      const response = await protectedFetch(url, { ...init, headers });
+      const response = await protectedFetch(url, init);
       return responseJson<T>(response);
     },
     [protectedFetch],
@@ -628,6 +628,22 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     [api],
   );
 
+  const restoreConversation = useCallback(async () => {
+    const saved = browserStorage()?.getItem("twiggy-session");
+    if (saved) {
+      // A selected thread can be older than the first page of recent conversations.
+      const response = await protectedFetch(`/api/chat?sessionId=${encodeURIComponent(saved)}`);
+      if (response.status !== 404 && response.status !== 400) {
+        return responseJson<{ sessionId: string; messages: ChatMessage[] }>(response);
+      }
+      browserStorage()?.removeItem("twiggy-session");
+    }
+    const { sessions } = await api<{ sessions: ChatSessionSummary[] }>("/api/chat");
+    const latest = sessions[0];
+    if (!latest) return { sessionId: "", messages: [] };
+    return api<{ sessionId: string; messages: ChatMessage[] }>(`/api/chat?sessionId=${latest.id}`);
+  }, [api, protectedFetch]);
+
   useEffect(() => {
     if (loginRequired || startup !== "loading") return;
     browserStorage()?.removeItem("twiggy-token");
@@ -636,16 +652,11 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
       try {
         const { user } = await api<{ user: UserProfile }>("/api/profile");
         if (!active) return;
-        const [history] = await Promise.all([
-          api<{ sessions: ChatSessionSummary[] }>("/api/chat"),
-          refreshCart(),
-          refreshOrders(),
-        ]);
+        expectedDiner.current = user.id;
+        const [history] = await Promise.all([restoreConversation(), refreshCart(), refreshOrders()]);
         if (!active) return;
-        const saved = browserStorage()?.getItem("twiggy-session");
-        const selected = history.sessions.find(session => session.id === saved);
-        if (saved && !selected) browserStorage()?.removeItem("twiggy-session");
-        setSessionId(selected?.id ?? history.sessions[0]?.id ?? "");
+        setSessionId(history.sessionId);
+        setMessages(history.messages);
         setProfile(user);
         setStartup("ready");
         void loadDiscovery(user);
@@ -654,18 +665,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
       }
     })();
     return () => { active = false; };
-  }, [api, startup, loginRequired, loadDiscovery, refreshCart, refreshOrders]);
-
-  useEffect(() => {
-    if (!authenticated || !sessionId) return;
-    let active = true;
-    void api<{ messages: ChatMessage[] }>(`/api/chat?sessionId=${encodeURIComponent(sessionId)}`)
-      .then((history) => { if (active) setMessages(history.messages); })
-      .catch((error: unknown) => {
-        if (active) setChatError(error instanceof Error ? error.message : "Could not load this conversation.");
-      });
-    return () => { active = false; };
-  }, [api, sessionId, authenticated]);
+  }, [api, startup, loginRequired, restoreConversation, loadDiscovery, refreshCart, refreshOrders]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -783,18 +783,31 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     requests.abort();
     onSignOut();
   }
-  function openConversation(id: string) {
+  const conversationRequest = useRef(0);
+  async function openConversation(id: string) {
+    setHistoryOpen(false);
+    browserStorage()?.setItem("twiggy-session", id);
+    if (id === sessionId && !chatError) return;
+    const request = ++conversationRequest.current;
+    setChatError("");
     setHistoryError("");
     setMessages([]);
     setTrace([]);
     setActivity([]);
     setPreview(null);
     setSessionId(id);
-    browserStorage()?.setItem("twiggy-session", id);
-    setHistoryOpen(false);
+    try {
+      const history = await api<{ messages: ChatMessage[] }>(`/api/chat?sessionId=${encodeURIComponent(id)}`);
+      if (request === conversationRequest.current) setMessages(history.messages);
+    } catch (error) {
+      if (request === conversationRequest.current) {
+        setChatError(error instanceof Error ? error.message : "Could not load this conversation.");
+      }
+    }
   }
 
   function startNewConversation() {
+    conversationRequest.current++;
     setSessionId("");
     browserStorage()?.removeItem("twiggy-session");
     setMessages([]);
@@ -1204,9 +1217,6 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     try {
       const response = await protectedFetch("/api/chat", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
         body: JSON.stringify({ sessionId: sessionId || undefined, text }),
       });
       if (!response.ok) {
@@ -1400,7 +1410,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     return (
       <main className="auth-page">
         <div role="alert">
-          <p>We couldn’t load your account, cart or orders. Please try again.</p>
+          <p>We couldn’t load your saved data. Please try again.</p>
           <button className="primary-button" onClick={() => setStartup("loading")}>Retry</button>
         </div>
       </main>

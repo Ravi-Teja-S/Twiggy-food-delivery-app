@@ -172,6 +172,9 @@ export async function getAuthenticatedUser(
     [credentialDigest(credential)],
   );
   const row = result.rows[0];
+  // A different tab may have replaced the cookie. This hint can only reject a mismatch.
+  const expectedDiner = request.headers.get("x-twiggy-diner");
+  if (expectedDiner !== null && expectedDiner !== row?.id) return null;
   return row ? userFromRow(row) : null;
 }
 

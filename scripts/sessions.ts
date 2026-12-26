@@ -143,13 +143,19 @@ await withCompetitionService(async (baseURL, db) => {
       await page.locator("input[type=password]").fill(credentials.password);
       await page.locator("input[type=password]").press("Enter");
     };
+    async function openOrderPreview() {
+      await page.getByRole("button", { name: "Cart 1" }).click();
+      await page.getByRole("button", { name: "Review order" }).click();
+    }
+    async function assertPreviousDinerHidden() {
+      assert.equal(await page.getByText(/Test street|Private dinner/).count(), 0);
+    }
     await page.reload();
     await signIn();
     await page.getByRole("button", { name: "Open Genie chat" }).click();
     await page.getByText("Private dinner", { exact: true }).waitFor();
     await page.getByRole("button", { name: "Close Genie", exact: true }).click();
-    await page.getByRole("button", { name: "Cart 1" }).click();
-    await page.getByRole("button", { name: "Review order" }).click();
+    await openOrderPreview();
     const approval = page.getByRole("checkbox", { name: /Deliver to this address/ });
     await approval.check();
     await page.getByRole("button", { name: /Confirm order & continue/ }).click();
@@ -161,15 +167,14 @@ await withCompetitionService(async (baseURL, db) => {
     await signingOutBrowser.clearCookies();
     await page.getByRole("button", { name: "Complete demo payment" }).click();
     await page.locator("input[type=email]").waitFor();
-    assert.equal(await page.getByText(/Test street|Private dinner/).count(), 0);
+    await assertPreviousDinerHidden();
     assert.equal((await addRice()).status(), 200);
     await page.route("**/api/orders", route => route.fulfill({ status: 502 }), { times: 1 });
     await signIn();
     await retry.click();
     await profileButton.waitFor();
     assert.deepEqual(mutations, ["/api/orders/place", "/api/auth/login"]);
-    await page.getByRole("button", { name: "Cart 1" }).click();
-    await page.getByRole("button", { name: "Review order" }).click();
+    await openOrderPreview();
     await page.getByText("2 × Rice").waitFor();
     assert.equal(await approval.isChecked(), false);
     assert.equal(await page.getByRole("button", { name: /Confirm order & continue/ }).isDisabled(), true);
@@ -185,20 +190,32 @@ await withCompetitionService(async (baseURL, db) => {
     const history = page.getByRole("button", { name: "Open conversation history" });
     await history.click();
     await page.getByRole("button", { name: /Private dinner/ }).click();
+    await page.getByText("Private dinner", { exact: true }).waitFor();
+    await page.route("**/api/chat?sessionId=*", route => route.fulfill({ status: 503 }), { times: 1 });
+    await page.reload();
+    await retry.click();
+    await page.getByRole("button", { name: "Open Genie chat" }).click();
+    await page.getByText("Private dinner", { exact: true }).waitFor();
     const cookie = (await signingOutBrowser.cookies()).find(c => c.name === "twiggy-web");
     assert.ok(cookie);
     await db.query(`UPDATE auth_sessions SET created_at = now() - interval '2 days',
       expires_at = now() - interval '1 day' WHERE credential_digest = $1`, [credentialDigest(cookie.value)]);
     await history.click();
     await page.getByRole("heading", { name: "Log in to Twiggy" }).waitFor();
-    assert.equal(await page.getByText(/Test street|Private dinner/).count(), 0);
+    await assertPreviousDinerHidden();
     await signIn(otherEmail);
     await page.getByRole("button", { name: "Cart 0" }).waitFor();
     await page.getByRole("button", { name: "Open Genie chat" }).click();
     await history.click();
     await page.getByText("Your conversations will appear here.").waitFor();
-    assert.equal(await page.getByText(/Test street|Private dinner/).count(), 0);
+    await assertPreviousDinerHidden();
     assert.equal(await page.evaluate(() => localStorage.getItem("twiggy-session")), null);
+    // Another tab changes the cookie while the second diner's page is still open.
+    await page.getByRole("button", { name: "Close conversation history" }).click();
+    assert.equal((await signingOutBrowser.request.post("/api/auth/login", { headers, data: credentials })).status(), 200);
+    await history.click();
+    await page.getByRole("heading", { name: "Log in to Twiggy" }).waitFor();
+    await assertPreviousDinerHidden();
     console.log("Passed expiry and different-diner isolation");
   } finally {
     await browser.close();
