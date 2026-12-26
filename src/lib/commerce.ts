@@ -363,7 +363,7 @@ export async function searchRestaurants(
      WHERE d.restaurant_id = ANY($1::text[])
        AND ($2::integer IS NULL OR d.price <= $2)
        AND ($3::boolean IS NULL OR ($3 = true AND d.veg_type = 'veg') OR $3 = false)
-       AND ($4::boolean IS NULL OR ($4 = true AND d.spice_level >= 3) OR $4 = false)
+       AND ($4::boolean IS NULL OR (d.spice_level >= 3) = $4)
        AND ($5::text IS NULL OR position($5 in lower(r.name)) > 0
          OR position($5 in lower(r.cuisine)) > 0
          OR position($5 in lower(d.name)) > 0)`,
@@ -565,7 +565,7 @@ export async function searchDishes(profile: AuthenticatedUser, rawInput: DishDis
      FROM dishes d WHERE d.restaurant_id = ANY($1::text[])
        AND ($2::integer IS NULL OR d.price <= $2)
        AND ($3::boolean IS NULL OR ($3 = true AND d.veg_type = 'veg') OR $3 = false)
-       AND ($4::boolean IS NULL OR ($4 = true AND d.spice_level >= 3) OR $4 = false)
+       AND ($4::boolean IS NULL OR (d.spice_level >= 3) = $4)
      ORDER BY d.id`,
     [relevantRestaurants.map((restaurant) => restaurant.id), input.maxPrice ?? null, input.vegetarian ?? null, input.spicy ?? null],
   );

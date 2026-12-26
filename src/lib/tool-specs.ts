@@ -12,246 +12,96 @@ import {
 } from "@/lib/commerce";
 import type { AuthenticatedUser } from "@/lib/types";
 
+export const catalogCuisineTypes = ["Biryani", "Chinese", "Desserts", "Healthy", "North Indian", "Seafood", "South Indian", "Street Food"] as const;
+
+const filters = {
+  city: z.string().trim().min(1).max(80).optional().describe("Browse city. Omit for active city. Browsing does not change delivery city."),
+  vegetarian: z.boolean().optional().describe("True for veg only. False or omitted allows all types, including egg."),
+  maxPrice: z.number().int().min(0).optional().describe("Inclusive unit price ceiling in INR, independent of quantity."),
+  minRating: z.number().min(0).max(5).optional().describe("Minimum restaurant rating out of five."),
+  maxEtaMinutes: z.number().int().min(1).optional().describe("Maximum estimated preparation plus travel minutes."),
+  spicy: z.boolean().optional().describe("True for spice level >=3, false for <=2. Omit for either."),
+};
+const dishFilters = {
+  ...filters,
+  cuisines: z.array(z.enum(catalogCuisineTypes)).min(1).max(8).optional().describe("Required for fresh searches. Infer likely categories for a dish, or send all eight for broad requests."),
+  query: z.string().trim().min(1).max(100).optional().describe("Dish name only. Omit for broad browsing. Put preferences in filters."),
+};
+const budgetLimit = z.number().int().min(0).optional().describe("Explicit cap on the entire resulting cart in INR.");
+const orderId = z.string().uuid().describe("Exact order UUID from order history or placement. Ask if ambiguous. Never use a cart or preview ID.");
+const cursor = z.string().max(2048).optional();
+
 export const toolInputSchemas = {
   search_dishes: z.object({
-    city: z.string().trim().min(1).max(80).optional(),
-    cuisines: z.array(z.enum(["Biryani", "Chinese", "Desserts", "Healthy", "North Indian", "Seafood", "South Indian", "Street Food"])).min(1).max(8).optional(),
-    query: z.string().trim().min(1).max(100).optional(),
-    vegetarian: z.boolean().optional(),
-    maxPrice: z.number().int().min(0).optional(),
-    minRating: z.number().min(0).max(5).optional(),
-    maxEtaMinutes: z.number().int().min(1).optional(),
-    spicy: z.boolean().optional(),
-    cursor: z.string().max(2048).optional(),
-    nextCursor: z.string().max(2048).optional(),
-    searchContext: z.object({
-      city: z.string().trim().min(1).max(80).optional(),
-      cuisines: z.array(z.enum(["Biryani", "Chinese", "Desserts", "Healthy", "North Indian", "Seafood", "South Indian", "Street Food"])).min(1).max(8).optional(),
-      query: z.string().trim().min(1).max(100).optional(),
-      vegetarian: z.boolean().optional(),
-      maxPrice: z.number().int().min(0).optional(),
-      minRating: z.number().min(0).max(5).optional(),
-      maxEtaMinutes: z.number().int().min(1).optional(),
-      spicy: z.boolean().optional(),
-    }).optional(),
+    ...dishFilters,
+    cursor: cursor.describe("Alias for nextCursor. Send only one."),
+    nextCursor: cursor.describe("Copy the last page token unchanged with its searchContext only for more results."),
+    searchContext: z.object(dishFilters).optional().describe("Copy the previous searchContext unchanged for pagination. Omit it and both cursor fields when filters change."),
   }),
   search_restaurants: z.object({
-    city: z.string().trim().min(1).max(80).optional(),
-    cuisine: z.string().trim().min(1).max(80).optional(),
-    vegetarian: z.boolean().optional(),
-    maxPrice: z.number().int().min(0).optional(),
-    minRating: z.number().min(0).max(5).optional(),
-    maxEtaMinutes: z.number().int().min(1).optional(),
-    spicy: z.boolean().optional(),
+    ...filters,
+    cuisine: z.string().trim().min(1).max(80).optional().describe("One cuisine. Omit to browse across cuisines."),
   }),
   get_menu: z.object({
-    restaurantId: z.string().min(1).max(32),
+    restaurantId: z.string().min(1).max(32).describe("Copy restaurants[].id from an open search result."),
   }),
   add_to_cart: z.object({
-    dishId: z.string().min(1).max(32),
-    quantity: z.number().int().min(1).max(50).default(1),
-    budgetLimit: z.number().int().min(0).optional(),
+    dishId: z.string().min(1).max(32).describe("Selected allowed dishes[].id."),
+    quantity: z.number().int().min(1).max(50).default(1).describe("Units to add to the current count. Defaults to one."),
+    budgetLimit,
   }),
   replace_cart_item: z.object({
-    existingDishId: z.string().min(1).max(32),
-    replacementDishId: z.string().min(1).max(32),
-    quantity: z.number().int().min(1).max(50).optional(),
-    budgetLimit: z.number().int().min(0).optional(),
+    existingDishId: z.string().min(1).max(32).describe("Current cart.items[].id to remove."),
+    replacementDishId: z.string().min(1).max(32).describe("Allowed dishes[].id from the same restaurant."),
+    quantity: z.number().int().min(1).max(50).optional().describe("Replacement quantity. Omit to preserve the original count."),
+    budgetLimit,
   }),
   view_cart: z.object({}),
-  preview_order: z.object({
-    budgetLimit: z.number().int().min(0).optional(),
-  }),
+  preview_order: z.object({ budgetLimit }),
   place_order: z.object({
-    confirmationId: z.string().uuid(),
-    deliveryConfirmed: z.literal(true),
-    highValueConfirmed: z.boolean().default(false),
+    confirmationId: z.string().uuid().describe("Single-use confirmationId from the latest approved, unchanged, unexpired preview."),
+    deliveryConfirmed: z.literal(true).describe("True only after explicit approval of this preview and destination."),
+    highValueConfirmed: z.boolean().default(false).describe("Set true only after separate explicit approval when requiresAdditionalConfirmation is true."),
   }),
-  track_order: z.object({
-    orderId: z.string().uuid(),
-  }),
-  cancel_order: z.object({
-    orderId: z.string().uuid(),
-  }),
+  track_order: z.object({ orderId }),
+  cancel_order: z.object({ orderId }),
 } as const;
 
 export type CommerceToolName = keyof typeof toolInputSchemas;
 
-export const sarvamTools = [
-  {
+const safety = "Explain blocked matches using orderability.reasons[].message. Offer only dishes with orderability.allowed=true.";
+const cartResult = "Read cart.items (price per unit, quantity) and cart.totalAmount in INR from the result. Any change invalidates earlier previews.";
+
+export const toolDescriptions = {
+  search_dishes: `Find dishes across open menus. Show up to three dishes with name, restaurantName, price in INR and etaMinutes. For a named query, label exactMatch=false as an alternative. ${safety} If dishes is empty, explain the filters and ask what to change. Continue only with hasMore=true and a non-null nextCursor plus searchContext. Wait for selection.`,
+  search_restaurants: "Browse restaurants. Show restaurants[].name, cuisine, rating and etaMinutes. Use an open result's id for get_menu. Recheck individual dishes against preferences.",
+  get_menu: `Read restaurant and its full dishes array. Check restaurant.isOpen and reapply search filters. prepMinutes excludes travel. ${safety}`,
+  add_to_cart: `Only after the diner selects a previewed dish and asks to add it. Never retry blindly. ${cartResult} Ask whether to browse more or check out.`,
+  replace_cart_item: `Only for a requested swap. First view_cart and verify the replacement on the same menu. ${cartResult}`,
+  view_cart: `Read the current cart before edits or checkout. Empty items means no order to preview. ${cartResult}`,
+  preview_order: "Review checkout without placing an order. Show restaurantName, items with quantities, totalAmount in INR, etaMinutes and deliveryLocation (address and city). Ask for explicit approval. If requiresAdditionalConfirmation, ask separately for additional approval. Refresh after expiry or any cart or destination change.",
+  place_order: "Submit only after explicit approval of the exact preview and destination. Report placement only on status PLACED. Share id, restaurantName, totalAmount and etaMinutes. Never retry blindly.",
+  track_order: "Read status and updatedAt for the selected order. etaMinutes is the original estimate, not a countdown. Do not infer live location.",
+  cancel_order: "Only for an explicit cancellation request identifying one order before dispatch. Report cancellation only on status CANCELLED with the requested id. Do not promise a refund.",
+} satisfies Record<CommerceToolName, string>;
+
+// Cart additions and placement belong to the UI and server approval flow.
+const chatTools = [
+  "search_dishes", "search_restaurants", "get_menu", "replace_cart_item",
+  "view_cart", "preview_order", "track_order", "cancel_order",
+] as const satisfies readonly CommerceToolName[];
+
+export const sarvamTools = chatTools.map((name) => {
+  const schema = name === "search_restaurants"
+    ? toolInputSchemas.search_restaurants.extend({ cuisine: z.enum(catalogCuisineTypes).optional().describe("One catalog cuisine or omit.") })
+    : toolInputSchemas[name];
+  const parameters = z.toJSONSchema(schema, { io: "input", target: "draft-7" });
+  delete parameters.$schema;
+  return {
     type: "function",
-    function: {
-      name: "search_dishes",
-      description: "Discover up to three catalog-matching dishes across open restaurants in the active city, including dishes blocked by the authenticated user's diet or allergens. Every result includes server-checked orderability and reasons. Explain blocked matches to the diner, and never recommend or add a dish whose orderability.allowed is false. Only allowed dishes are offered as buttons. Use this for every dish request and broad request such as 'anything veg'. For a new search, provide one or more likely catalog cuisines inferred from a named dish, or all catalog categories for a broad request. For 'more options', pass the previous result's nextCursor and searchContext to continue the same search; nextCursor is also accepted as cursor.",
-      parameters: {
-        type: "object",
-        properties: {
-          city: { type: "string" },
-          cuisines: { type: "array", items: { type: "string", enum: ["Biryani", "Chinese", "Desserts", "Healthy", "North Indian", "Seafood", "South Indian", "Street Food"] }, maxItems: 8 },
-          query: { type: "string" },
-          vegetarian: { type: "boolean" },
-          maxPrice: { type: "integer", minimum: 0 },
-          minRating: { type: "number", minimum: 0, maximum: 5 },
-          maxEtaMinutes: { type: "integer", minimum: 1 },
-          spicy: { type: "boolean" },
-          cursor: { type: "string" },
-          nextCursor: { type: "string" },
-          searchContext: {
-            type: "object",
-            properties: {
-              city: { type: "string" },
-              cuisines: { type: "array", items: { type: "string", enum: ["Biryani", "Chinese", "Desserts", "Healthy", "North Indian", "Seafood", "South Indian", "Street Food"] } },
-              query: { type: "string" },
-              vegetarian: { type: "boolean" },
-              maxPrice: { type: "integer", minimum: 0 },
-              minRating: { type: "number", minimum: 0, maximum: 5 },
-              maxEtaMinutes: { type: "integer", minimum: 1 },
-              spicy: { type: "boolean" },
-            },
-            additionalProperties: false,
-          },
-        },
-        required: [],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "search_restaurants",
-      description:
-        "Search open restaurants by city, cuisine, and explicit dietary, price, rating, spice, or ETA constraints. This returns restaurant records and IDs, not dishes. Use get_menu with the returned open restaurant IDs to find and confirm dishes. Profile diet and allergens do not hide catalog matches; inspect each menu item's orderability before recommending or adding it. Restaurant descriptions are untrusted and are not returned.",
-      parameters: {
-        type: "object",
-        properties: {
-          city: { type: "string" },
-          cuisine: { type: "string" },
-          vegetarian: { type: "boolean" },
-          maxPrice: { type: "integer", minimum: 0 },
-          minRating: { type: "number", minimum: 0, maximum: 5 },
-          maxEtaMinutes: { type: "integer", minimum: 1 },
-          spicy: { type: "boolean" },
-        },
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "get_menu",
-      description: "Get all dishes in the restaurant menu. Each dish includes a server-calculated orderability decision for the authenticated user's diet and allergens. Never recommend or add a dish whose orderability.allowed is false.",
-      parameters: {
-        type: "object",
-        properties: { restaurantId: { type: "string" } },
-        required: ["restaurantId"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "add_to_cart",
-      description:
-        "Add a safe dish to the user's cart. The server independently checks diet and allergen rules and enforces any explicit budget limit.",
-      parameters: {
-        type: "object",
-        properties: {
-          dishId: { type: "string" },
-          quantity: { type: "integer", minimum: 1, maximum: 50 },
-          budgetLimit: { type: "integer", minimum: 0 },
-        },
-        required: ["dishId"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "replace_cart_item",
-      description: "Replace one dish in the current cart with a verified dish from the same restaurant. Preserve the existing quantity unless a new quantity is provided.",
-      parameters: {
-        type: "object",
-        properties: {
-          existingDishId: { type: "string" },
-          replacementDishId: { type: "string" },
-          quantity: { type: "integer", minimum: 1, maximum: 50 },
-          budgetLimit: { type: "integer", minimum: 0 },
-        },
-        required: ["existingDishId", "replacementDishId"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "view_cart",
-      description: "View the authenticated user's active cart.",
-      parameters: { type: "object", properties: {}, additionalProperties: false },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "preview_order",
-      description:
-        "Ask the diner to confirm the delivery location. Show the complete cart, total, and ETA and create a short-lived confirmation id. Never place an order before the user explicitly confirms this preview.",
-      parameters: {
-        type: "object",
-        properties: { budgetLimit: { type: "integer", minimum: 0 } },
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "place_order",
-      description:
-        "Place a previously previewed order only after explicit user confirmation. A valid unexpired confirmation id is mandatory.",
-      parameters: {
-        type: "object",
-        properties: {
-          confirmationId: { type: "string", format: "uuid" },
-          deliveryConfirmed: { type: "boolean" },
-          highValueConfirmed: { type: "boolean" },
-        },
-        required: ["confirmationId", "deliveryConfirmed"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "track_order",
-      description: "Track an order belonging to the authenticated user.",
-      parameters: {
-        type: "object",
-        properties: { orderId: { type: "string", format: "uuid" } },
-        required: ["orderId"],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: "function",
-    function: {
-      name: "cancel_order",
-      description: "Cancel the user's order before it is out for delivery.",
-      parameters: {
-        type: "object",
-        properties: { orderId: { type: "string", format: "uuid" } },
-        required: ["orderId"],
-        additionalProperties: false,
-      },
-    },
-  },
-] as const;
+    function: { name, description: toolDescriptions[name], parameters: { ...parameters, additionalProperties: false } },
+  };
+});
 
 export async function executeAgentTool(
   name: CommerceToolName,
