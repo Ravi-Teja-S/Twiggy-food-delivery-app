@@ -26,24 +26,25 @@ export function credentialDigest(credential: string): string {
 export const WEB_COOKIE_NAME = "twiggy-web";
 export const WEB_SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 
-export async function createMcpSession(userId: string, db: Pick<PoolClient, "query"> = getPool()): Promise<string> {
+type SessionDatabase = Pick<PoolClient, "query">;
+
+async function issueSession(userId: string, type: "WEB" | "MCP", db: SessionDatabase): Promise<string> {
   const credential = createOpaqueCredential();
+  const lifetime = type === "WEB" ? WEB_SESSION_MAX_AGE_SECONDS : 12 * 60 * 60;
   await db.query(
     `INSERT INTO auth_sessions (user_id, session_type, credential_digest, expires_at)
-     VALUES ($1, 'MCP', $2, now() + interval '12 hours')`,
-    [userId, credentialDigest(credential)],
+     VALUES ($1, $2, $3, now() + $4 * interval '1 second')`,
+    [userId, type, credentialDigest(credential), lifetime],
   );
   return credential;
 }
 
-export async function createWebSession(userId: string): Promise<string> {
-  const credential = createOpaqueCredential();
-  await query(
-    `INSERT INTO auth_sessions (user_id, session_type, credential_digest, expires_at)
-     VALUES ($1, 'WEB', $2, now() + $3 * interval '1 second')`,
-    [userId, credentialDigest(credential), WEB_SESSION_MAX_AGE_SECONDS],
-  );
-  return credential;
+export function createMcpSession(userId: string, db: SessionDatabase = getPool()): Promise<string> {
+  return issueSession(userId, "MCP", db);
+}
+
+export function createWebSession(userId: string): Promise<string> {
+  return issueSession(userId, "WEB", getPool());
 }
 
 export async function listActiveSessions(request: Request, ownerId: string) {

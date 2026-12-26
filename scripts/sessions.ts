@@ -69,8 +69,9 @@ await withCompetitionService(async (baseURL, db) => {
     assert.equal((await signingOutBrowser.request.patch("/api/profile", {
       headers: { origin: "https://other.example", "sec-fetch-site": "cross-site" }, data: { budget: 12345 },
     })).status(), 401);
-    assert.notEqual((await (await signingOutBrowser.request.get("/api/profile")).json()).user.budget, 12345);
-    const owner = (await (await signingOutBrowser.request.get("/api/profile")).json()).user.id;
+    const { user } = await (await signingOutBrowser.request.get("/api/profile")).json();
+    assert.notEqual(user.budget, 12345);
+    const owner = user.id;
     const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
     const claims = { sub: owner, email: credentials.email, exp: Math.floor(Date.now() / 1000) + 3600 };
     const signed = encode({ alg: "HS256" }) + "." + encode(claims);
