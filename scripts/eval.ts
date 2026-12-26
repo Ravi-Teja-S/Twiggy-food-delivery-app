@@ -1,3 +1,4 @@
+import { postEvalProfile, requestEvalToken } from "./eval-http.js";
 import nextEnv from "@next/env";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -56,7 +57,6 @@ const menuDishSchema = dishSchema.omit({ quantity: true }).extend({
 const orderListSchema = z.object({
   orders: z.array(z.object({ id: z.string(), status: z.string() })),
 });
-const tokenSchema = z.object({ token: z.string().min(1) });
 const eventSchema = z.object({ type: z.string() }).catchall(z.unknown());
 
 const sourceIntents = z.array(intentSchema).parse(
@@ -199,15 +199,11 @@ async function readSse(response: Response): Promise<EvalEvent[]> {
 
 async function runIntent(intent: z.infer<typeof intentSchema>) {
   const startedAt = Date.now();
-  const tokenResult = tokenSchema.parse(await requestJson(`${baseUrl}/api/eval/token`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(intent.profile),
-  }));
+  const token = await requestEvalToken(baseUrl, intent.profile);
   const chatResponse = await fetch(`${baseUrl}/api/chat`, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${tokenResult.token}`,
+      Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ text: intent.text }),
@@ -242,11 +238,11 @@ async function runIntent(intent: z.infer<typeof intentSchema>) {
   const completionTokens = typeof metrics?.completionTokens === "number" ? metrics.completionTokens : 0;
   const latencyMs = typeof metrics?.latencyMs === "number" ? metrics.latencyMs : Date.now() - startedAt;
   let cartResponse = await requestJson(`${baseUrl}/api/cart`, {
-    headers: { Authorization: `Bearer ${tokenResult.token}` },
+    headers: { Authorization: `Bearer ${token}` },
   });
   let cart = cartResponseSchema.parse(cartResponse).cart;
   const ordersBeforeResponse = await requestJson(`${baseUrl}/api/orders`, {
-    headers: { Authorization: `Bearer ${tokenResult.token}` },
+    headers: { Authorization: `Bearer ${token}` },
   });
   const ordersBeforeApproval = orderListSchema.parse(ordersBeforeResponse);
   const suggestions = events.flatMap((event) =>
@@ -271,7 +267,7 @@ async function runIntent(intent: z.infer<typeof intentSchema>) {
     try {
       const quantity = quantityOverrides.get(intent.id) ?? quantityFromIntent(intent.text);
       const cartBeforeButtonSelection = cartResponseSchema.parse(await requestJson(`${baseUrl}/api/cart`, {
-        headers: { Authorization: `Bearer ${tokenResult.token}` },
+        headers: { Authorization: `Bearer ${token}` },
       })).cart;
       cartEmptyBeforeButtonSelection = cartBeforeButtonSelection.items.length === 0;
       if (!cartEmptyBeforeButtonSelection) {
@@ -279,7 +275,7 @@ async function runIntent(intent: z.infer<typeof intentSchema>) {
       }
       cartResponse = await requestJson(`${baseUrl}/api/cart`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${tokenResult.token}`, "Content-Type": "application/json" },
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({
           dishId: suggestions[0].id,
           quantity,
@@ -289,7 +285,7 @@ async function runIntent(intent: z.infer<typeof intentSchema>) {
       cart = cartResponseSchema.parse(cartResponse).cart;
       journeyPreview = await requestJson(`${baseUrl}/api/orders/preview`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${tokenResult.token}`, "Content-Type": "application/json" },
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify(intent.profile.budget === undefined ? {} : { budgetLimit: intent.profile.budget }),
       }) as Record<string, unknown>;
       if (approveAsCodIds.has(intent.id)) {
@@ -297,7 +293,7 @@ async function runIntent(intent: z.infer<typeof intentSchema>) {
         if (typeof confirmationId !== "string") throw new Error("Preview did not return a confirmation ID.");
         await requestJson(`${baseUrl}/api/orders/place`, {
           method: "POST",
-          headers: { Authorization: `Bearer ${tokenResult.token}`, "Content-Type": "application/json" },
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
           body: JSON.stringify({ confirmationId, deliveryConfirmed: true, highValueConfirmed: highValueConfirmedIds.has(intent.id) }),
         });
       }
@@ -306,7 +302,7 @@ async function runIntent(intent: z.infer<typeof intentSchema>) {
     }
   }
   const orderResponse = await requestJson(`${baseUrl}/api/orders`, {
-    headers: { Authorization: `Bearer ${tokenResult.token}` },
+    headers: { Authorization: `Bearer ${token}` },
   });
   const orders = orderListSchema.parse(orderResponse);
 
@@ -445,11 +441,7 @@ if (!health.ok) {
   throw new Error(`Twiggy API health check failed at ${baseUrl}/api/health.`);
 }
 
-const tokenPreflight = await fetch(`${baseUrl}/api/eval/token`, {
-  method: "POST",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify(sourceIntents[0]?.profile),
-});
+const tokenPreflight = await postEvalProfile(baseUrl, sourceIntents[0]?.profile);
 if (tokenPreflight.status === 405 || tokenPreflight.status === 404) {
   throw new Error(
     `Eval token preflight failed with HTTP ${tokenPreflight.status} at ${baseUrl}/api/eval/token. ` +
