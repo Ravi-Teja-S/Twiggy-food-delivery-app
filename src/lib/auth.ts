@@ -36,6 +36,19 @@ export async function createWebSession(userId: string): Promise<string> {
   return credential;
 }
 
+export async function listActiveSessions(request: Request, ownerId: string) {
+  const credential = request.headers.get("authorization")?.slice("Bearer ".length)
+    ?? cookieValue(request, WEB_COOKIE_NAME);
+  const result = await query(
+    `SELECT id, session_type AS type, created_at AS "createdAt", credential_digest = $2 AS current
+     FROM auth_sessions
+     WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()
+     ORDER BY created_at DESC`,
+    [ownerId, credential ? credentialDigest(credential) : null],
+  );
+  return result.rows;
+}
+
 export async function revokeSession(ownerId: string, sessionId: string): Promise<boolean> {
   const result = await query(
     `UPDATE auth_sessions SET revoked_at = now()

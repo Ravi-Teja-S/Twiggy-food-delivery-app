@@ -1,5 +1,10 @@
 import { expect, it } from "vitest";
-import { DELETE } from "./route";
+import { DELETE, GET } from "./route";
+
+it("requires authentication to discover session IDs", async () => {
+  const response = await GET(new Request("https://twiggy.test/api/auth/sessions"));
+  expect(response.status).toBe(401);
+});
 
 it("rejects cross-site session revocation", async () => {
   const response = await DELETE(new Request("https://twiggy.test/api/auth/sessions", {

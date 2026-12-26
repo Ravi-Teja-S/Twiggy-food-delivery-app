@@ -8,18 +8,18 @@ import { withCompetitionService } from "./competition-service.js";
 await withCompetitionService(async (baseURL, db) => {
   const browser = await chromium.launch({ channel: "chrome" });
   try {
-    const a = await browser.newContext({ baseURL });
-    const b = await browser.newContext({ baseURL });
+    const signingOutBrowser = await browser.newContext({ baseURL });
+    const survivingBrowser = await browser.newContext({ baseURL });
     const credentials = { email: "diner@example.com", password: "session-test" };
     const headers = { origin: baseURL };
-    const signup = await a.request.post("/api/auth/signup", {
+    const signup = await signingOutBrowser.request.post("/api/auth/signup", {
       headers, data: { ...credentials, diet: "veg", city: "Pune", address: "Test street" },
     });
     assert.equal(signup.status(), 201);
-    const login = () => b.request.post("/api/auth/login", { headers, data: credentials });
+    const login = () => survivingBrowser.request.post("/api/auth/login", { headers, data: credentials });
     assert.equal((await login()).status(), 200);
-    const original = await a.storageState();
-    const owner = (await (await a.request.get("/api/profile")).json()).user.id;
+    const original = await signingOutBrowser.storageState();
+    const owner = (await (await signingOutBrowser.request.get("/api/profile")).json()).user.id;
     const conversation = randomUUID();
     const cart = randomUUID();
     await db.query("INSERT INTO chat_sessions (id,user_id) VALUES ($1,$2)", [conversation, owner]);
@@ -43,7 +43,7 @@ await withCompetitionService(async (baseURL, db) => {
     const first = await assistant();
     const second = await assistant();
     assert.ok((await (await first.list()).json()).result.tools.length);
-    const page = await a.newPage();
+    const page = await signingOutBrowser.newPage();
     await page.goto("/");
     const delayed = Promise.withResolvers<void>();
     await page.route("**/api/chat", async route => {
@@ -61,23 +61,32 @@ await withCompetitionService(async (baseURL, db) => {
     await page.route("**/api/auth/logout", route => route.fulfill({ status: 503 }), { times: 1 });
     await page.getByRole("button", { name: /Open profile for/ }).click();
     await page.getByRole("button", { name: "Sign out" }).click();
+    await page.getByRole("alert").filter({ hasText: "sign-out" }).waitFor();
+    const restoreStorage = await page.evaluateHandle(() => {
+      const original = Object.getOwnPropertyDescriptor(window, "localStorage")!;
+      Object.defineProperty(window, "localStorage", {
+        configurable: true, get() { throw new DOMException("Storage blocked", "SecurityError"); },
+      });
+      return () => { Object.defineProperty(window, "localStorage", original); };
+    });
     await page.getByRole("button", { name: "Retry sign out" }).click({ timeout: 5000 });
     await page.locator("input[type=email]").waitFor();
+    await restoreStorage.evaluate(restore => restore());
     delayed.resolve();
     assert.equal(await chat.response(), null);
     assert.equal(await page.evaluate(() => localStorage.getItem("twiggy-session")), null);
-    assert.ok(!(await a.cookies()).some(c => c.name === "twiggy-web"));
+    assert.ok(!(await signingOutBrowser.cookies()).some(c => c.name === "twiggy-web"));
     const replay = await browser.newContext({ baseURL, storageState: original });
     assert.equal((await replay.request.get("/api/profile")).status(), 401);
-    assert.equal((await b.request.get("/api/profile")).status(), 200);
+    assert.equal((await survivingBrowser.request.get("/api/profile")).status(), 200);
     assert.ok((await (await first.list()).json()).result.tools.length);
-    assert.equal((await a.request.post("/api/auth/login", { headers, data: credentials })).status(), 200);
-    assert.equal((await (await a.request.get("/api/chat")).json()).sessions[0].id, conversation);
-    assert.equal((await (await a.request.get("/api/cart")).json()).cart.id, cart);
+    assert.equal((await signingOutBrowser.request.post("/api/auth/login", { headers, data: credentials })).status(), 200);
+    assert.equal((await (await signingOutBrowser.request.get("/api/chat")).json()).sessions[0].id, conversation);
+    assert.equal((await (await signingOutBrowser.request.get("/api/cart")).json()).cart.id, cart);
     console.log("Passed browser logout, replay, client isolation and saved work");
 
     const other = await requestEvalToken(baseURL, { diet: "veg", allergens: [], city: "Pune", budget: 500 });
-    const revoke = (sessionId: string, token?: string) => b.request.delete("/api/auth/sessions", {
+    const revoke = (sessionId: string, token?: string) => survivingBrowser.request.delete("/api/auth/sessions", {
       headers: token ? { authorization: "Bearer " + token } : headers, data: { sessionId },
     });
     assert.equal((await revoke(first.id, other)).status(), 404);
@@ -86,14 +95,22 @@ await withCompetitionService(async (baseURL, db) => {
     assert.equal((await first.list()).status, 401);
     assert.ok((await (await second.list()).json()).result.tools.length);
     console.log("Passed owner checks and independent MCP revocation");
-    const web = await db.query("SELECT id FROM auth_sessions WHERE credential_digest = $1",
-      [credentialDigest((await a.cookies()).find(c => c.name === "twiggy-web")!.value)]);
-    const webId = web.rows[0].id;
+    const listed = await survivingBrowser.request.get("/api/auth/sessions");
+    assert.equal(listed.status(), 200);
+    const { sessions } = await listed.json() as { sessions: { id: string; type: string; current: boolean }[] };
+    assert.equal(sessions.length, 3);
+    for (const session of sessions) {
+      assert.deepEqual(Object.keys(session).sort(), ["createdAt", "current", "id", "type"]);
+    }
+    assert.ok(sessions.some(s => s.type === "MCP" && s.id === second.id));
+    const target = sessions.find(s => s.type === "WEB" && !s.current);
+    assert.ok(target);
+    const webId = target.id;
     assert.equal((await revoke(webId, other)).status(), 404);
-    assert.equal((await a.request.get("/api/profile")).status(), 200);
+    assert.equal((await signingOutBrowser.request.get("/api/profile")).status(), 200);
     assert.equal((await revoke(webId)).status(), 204);
-    assert.equal((await a.request.get("/api/profile")).status(), 401);
-    assert.equal((await b.request.get("/api/profile")).status(), 200);
+    assert.equal((await signingOutBrowser.request.get("/api/profile")).status(), 401);
+    assert.equal((await survivingBrowser.request.get("/api/profile")).status(), 200);
   } finally {
     await browser.close();
   }

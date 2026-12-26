@@ -324,12 +324,21 @@ function watchAppearance(refresh: () => void) {
   return () => media.removeEventListener("change", refresh);
 }
 
+function browserStorage() {
+  try {
+    return window.localStorage;
+  } catch {
+    // Browsers can allow session cookies while blocking access to web storage.
+    return undefined;
+  }
+}
+
 export default function GenieApp() {
   const [logout, setLogout] = useState<"idle" | "pending" | "failed">("idle");
 
   async function signOut() {
     setLogout("pending");
-    window.localStorage.removeItem("twiggy-session");
+    browserStorage()?.removeItem("twiggy-session");
     try {
       const response = await fetch("/api/auth/logout", { method: "POST", keepalive: true });
       setLogout(response.ok ? "idle" : "failed");
@@ -369,7 +378,7 @@ function DinerSession({ onSignOut }: { onSignOut: () => void }) {
   const [allergens, setAllergens] = useState("");
 
   const [sessionId, setSessionId] = useState(
-    () => (typeof window === "undefined" ? "" : window.localStorage.getItem("twiggy-session") ?? ""),
+    () => (typeof window === "undefined" ? "" : browserStorage()?.getItem("twiggy-session") ?? ""),
   );
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [chatSessions, setChatSessions] = useState<ChatSessionSummary[]>([]);
@@ -605,7 +614,7 @@ function DinerSession({ onSignOut }: { onSignOut: () => void }) {
   );
 
   useEffect(() => {
-    window.localStorage.removeItem("twiggy-token");
+    browserStorage()?.removeItem("twiggy-token");
     let active = true;
     void (async () => {
       try {
@@ -636,7 +645,7 @@ function DinerSession({ onSignOut }: { onSignOut: () => void }) {
         await Promise.all([refreshCart(), refreshOrders(), loadDiscovery(result.user)]);
       } catch {
         if (active) {
-          window.localStorage.removeItem("twiggy-session");
+          browserStorage()?.removeItem("twiggy-session");
           setAuthenticated(false);
           setSessionChecked(true);
           setSessionId("");
@@ -768,7 +777,7 @@ function DinerSession({ onSignOut }: { onSignOut: () => void }) {
           body: JSON.stringify(body),
         }),
       );
-      window.localStorage.removeItem("twiggy-session");
+      browserStorage()?.removeItem("twiggy-session");
       setSessionId("");
       setMessages([]);
       setTrace([]);
@@ -801,13 +810,13 @@ function DinerSession({ onSignOut }: { onSignOut: () => void }) {
     setActivity([]);
     setPreview(null);
     setSessionId(id);
-    window.localStorage.setItem("twiggy-session", id);
+    browserStorage()?.setItem("twiggy-session", id);
     setHistoryOpen(false);
   }
 
   function startNewConversation() {
     setSessionId("");
-    window.localStorage.removeItem("twiggy-session");
+    browserStorage()?.removeItem("twiggy-session");
     setMessages([]);
     setTrace([]);
     setActivity([]);
@@ -1243,7 +1252,7 @@ function DinerSession({ onSignOut }: { onSignOut: () => void }) {
         const data = JSON.parse(dataLine.slice(5).trim()) as Record<string, unknown>;
         if (eventName === "session" && typeof data.sessionId === "string") {
           setSessionId(data.sessionId);
-          window.localStorage.setItem("twiggy-session", data.sessionId);
+          browserStorage()?.setItem("twiggy-session", data.sessionId);
         } else if (eventName === "text" && typeof data.text === "string") {
           assistantCompleted = true;
           const suggestions = Array.isArray(data.suggestions) ? data.suggestions as ChatDishSuggestion[] : undefined;
