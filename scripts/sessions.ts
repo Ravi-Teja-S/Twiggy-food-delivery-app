@@ -13,7 +13,7 @@ await withCompetitionService(async (baseURL, db) => {
     const credentials = { email: "diner@example.com", password: "session-test" };
     const headers = { origin: baseURL };
     const signup = await signingOutBrowser.request.post("/api/auth/signup", {
-      headers, data: { ...credentials, diet: "veg", city: "Pune", address: "Test street" },
+      headers, data: { ...credentials, diet: "veg", city: "Pune", address: "Test street", latitude: 18.52, longitude: 73.85 },
     });
     assert.equal(signup.status(), 201);
     const login = () => survivingBrowser.request.post("/api/auth/login", { headers, data: credentials });
@@ -44,7 +44,23 @@ await withCompetitionService(async (baseURL, db) => {
     const second = await assistant();
     assert.ok((await (await first.list()).json()).result.tools.length);
     const page = await signingOutBrowser.newPage();
-    await page.goto("/");
+    page.setDefaultTimeout(10000);
+    const profileButton = page.getByRole("button", { name: /Open profile for/ });
+    const retry = page.getByRole("button", { name: "Retry", exact: true });
+    for (const resource of ["profile", "cart", "orders"]) {
+      for (const failure of ["network", "503"]) {
+        const path = "**/api/" + resource;
+        await page.route(path, route => failure === "network" ? route.abort() : route.fulfill({ status: 503 }));
+        await page.goto("/", { timeout: 60000 });
+        await retry.waitFor();
+        await page.unroute(path);
+        await retry.click();
+        await profileButton.waitFor();
+        assert.equal((await signingOutBrowser.cookies()).find(c => c.name === "twiggy-web")?.value,
+          original.cookies.find(c => c.name === "twiggy-web")?.value);
+      }
+    }
+    console.log("Passed startup retries with the original browser session");
     const delayed = Promise.withResolvers<void>();
     await page.route("**/api/chat", async route => {
       if (route.request().method() !== "POST") return route.continue();
@@ -111,6 +127,79 @@ await withCompetitionService(async (baseURL, db) => {
     assert.equal((await revoke(webId)).status(), 204);
     assert.equal((await signingOutBrowser.request.get("/api/profile")).status(), 401);
     assert.equal((await survivingBrowser.request.get("/api/profile")).status(), 200);
+
+    await db.query(`
+      INSERT INTO restaurants (id, name, city, cuisine, description, latitude, longitude, rating, open_hours, is_open, price_band)
+      VALUES ('test', 'Kitchen', 'Pune', 'Indian', 'Local fixture', 18.52, 73.85, 4,
+        CASE WHEN extract(hour FROM now() AT TIME ZONE 'Asia/Kolkata') < 12
+          THEN '00:00-18:00' ELSE '12:00-06:00' END, true, 1);
+      INSERT INTO dishes (id, restaurant_id, name, veg_type, jain_friendly, spice_level, allergens, price, prep_minutes, rating)
+      VALUES ('rice', 'test', 'Rice', 'veg', true, 1, '{}', 100, 10, 4);
+    `);
+    const addRice = () => survivingBrowser.request.post("/api/cart", { headers, data: { dishId: "rice" } });
+    assert.equal((await addRice()).status(), 200);
+    const signIn = async (email = credentials.email) => {
+      await page.locator("input[type=email]").fill(email);
+      await page.locator("input[type=password]").fill(credentials.password);
+      await page.locator("input[type=password]").press("Enter");
+    };
+    await page.reload();
+    await signIn();
+    await page.getByRole("button", { name: "Open Genie chat" }).click();
+    await page.getByText("Private dinner", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Close Genie", exact: true }).click();
+    await page.getByRole("button", { name: "Cart 1" }).click();
+    await page.getByRole("button", { name: "Review order" }).click();
+    const approval = page.getByRole("checkbox", { name: /Deliver to this address/ });
+    await approval.check();
+    await page.getByRole("button", { name: /Confirm order & continue/ }).click();
+    const mutations: string[] = [];
+    page.on("request", request => {
+      const path = new URL(request.url()).pathname;
+      if (request.method() !== "GET" && path.startsWith("/api/")) mutations.push(path);
+    });
+    await signingOutBrowser.clearCookies();
+    await page.getByRole("button", { name: "Complete demo payment" }).click();
+    await page.locator("input[type=email]").waitFor();
+    assert.equal(await page.getByText(/Test street|Private dinner/).count(), 0);
+    assert.equal((await addRice()).status(), 200);
+    await page.route("**/api/orders", route => route.fulfill({ status: 502 }), { times: 1 });
+    await signIn();
+    await retry.click();
+    await profileButton.waitFor();
+    assert.deepEqual(mutations, ["/api/orders/place", "/api/auth/login"]);
+    await page.getByRole("button", { name: "Cart 1" }).click();
+    await page.getByRole("button", { name: "Review order" }).click();
+    await page.getByText("2 × Rice").waitFor();
+    assert.equal(await approval.isChecked(), false);
+    assert.equal(await page.getByRole("button", { name: /Confirm order & continue/ }).isDisabled(), true);
+    assert.equal(mutations.at(-1), "/api/orders/preview");
+    console.log("Passed saved Conversation, Shopping Cycle and fresh approval after recovery");
+
+    const otherEmail = "other@example.com";
+    assert.equal((await replay.request.post("/api/auth/signup", {
+      headers, data: { ...credentials, email: otherEmail, diet: "veg", city: "Pune", address: "Other street" },
+    })).status(), 201);
+    await page.unroute("**/api/chat");
+    await page.getByRole("button", { name: "Open Genie chat" }).click();
+    const history = page.getByRole("button", { name: "Open conversation history" });
+    await history.click();
+    await page.getByRole("button", { name: /Private dinner/ }).click();
+    const cookie = (await signingOutBrowser.cookies()).find(c => c.name === "twiggy-web");
+    assert.ok(cookie);
+    await db.query(`UPDATE auth_sessions SET created_at = now() - interval '2 days',
+      expires_at = now() - interval '1 day' WHERE credential_digest = $1`, [credentialDigest(cookie.value)]);
+    await history.click();
+    await page.getByRole("heading", { name: "Log in to Twiggy" }).waitFor();
+    assert.equal(await page.getByText(/Test street|Private dinner/).count(), 0);
+    await signIn(otherEmail);
+    await page.getByRole("button", { name: "Cart 0" }).waitFor();
+    await page.getByRole("button", { name: "Open Genie chat" }).click();
+    await history.click();
+    await page.getByText("Your conversations will appear here.").waitFor();
+    assert.equal(await page.getByText(/Test street|Private dinner/).count(), 0);
+    assert.equal(await page.evaluate(() => localStorage.getItem("twiggy-session")), null);
+    console.log("Passed expiry and different-diner isolation");
   } finally {
     await browser.close();
   }

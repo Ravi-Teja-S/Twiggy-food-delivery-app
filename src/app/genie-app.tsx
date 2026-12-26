@@ -334,6 +334,7 @@ function browserStorage() {
 }
 
 export default function GenieApp() {
+  const [loginRequired, setLoginRequired] = useState(false);
   const [logout, setLogout] = useState<"idle" | "pending" | "failed">("idle");
 
   async function signOut() {
@@ -348,7 +349,10 @@ export default function GenieApp() {
   }
 
   // Unmount the entire diner tree so late responses cannot populate a new login.
-  if (logout === "idle") return <DinerSession onSignOut={signOut} />;
+  if (logout === "idle") {
+    return <DinerSession key={loginRequired ? "login" : "diner"} loginRequired={loginRequired}
+      setLoginRequired={setLoginRequired} onSignOut={signOut} />;
+  }
   return (
     <main className="auth-page">
       {logout === "pending" ? <p role="status">Signing out…</p> : (
@@ -361,13 +365,17 @@ export default function GenieApp() {
   );
 }
 
-function DinerSession({ onSignOut }: { onSignOut: () => void }) {
+function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
+  onSignOut: () => void;
+  loginRequired: boolean;
+  setLoginRequired: (required: boolean) => void;
+}) {
   const [requests] = useState(() => new AbortController());
   const deviceDark = useSyncExternalStore(watchAppearance, () => window.matchMedia(darkQuery).matches, () => false);
-  const [authenticated, setAuthenticated] = useState(false);
-  const [sessionChecked, setSessionChecked] = useState(false);
+  const [startup, setStartup] = useState<"loading" | "failed" | "ready">("loading");
+  const authenticated = startup === "ready";
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [authMode, setAuthMode] = useState<"login" | "signup">("signup");
+  const [authMode, setAuthMode] = useState<"login" | "signup">("login");
   const [authError, setAuthError] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [email, setEmail] = useState("");
@@ -377,9 +385,7 @@ function DinerSession({ onSignOut }: { onSignOut: () => void }) {
   const [address, setAddress] = useState("");
   const [allergens, setAllergens] = useState("");
 
-  const [sessionId, setSessionId] = useState(
-    () => (typeof window === "undefined" ? "" : browserStorage()?.getItem("twiggy-session") ?? ""),
-  );
+  const [sessionId, setSessionId] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [chatSessions, setChatSessions] = useState<ChatSessionSummary[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -537,16 +543,25 @@ function DinerSession({ onSignOut }: { onSignOut: () => void }) {
     };
   }, [mobileMenuOpen]);
 
+  const protectedFetch = useCallback(async (url: string, init?: RequestInit) => {
+    const response = await fetch(url, { ...init, signal: requests.signal });
+    if (response.status === 401 && !requests.signal.aborted) {
+      requests.abort();
+      setLoginRequired(true);
+    }
+    return response;
+  }, [requests, setLoginRequired]);
+
   const api = useCallback(
     async <T,>(url: string, init: RequestInit = {}): Promise<T> => {
       const headers = new Headers(init.headers);
       if (init.body) {
         headers.set("Content-Type", "application/json");
       }
-      const response = await fetch(url, { ...init, headers, signal: requests.signal });
+      const response = await protectedFetch(url, { ...init, headers });
       return responseJson<T>(response);
     },
-    [requests],
+    [protectedFetch],
   );
 
   const cartRequestRef = useRef(0);
@@ -614,53 +629,32 @@ function DinerSession({ onSignOut }: { onSignOut: () => void }) {
   );
 
   useEffect(() => {
+    if (loginRequired || startup !== "loading") return;
     browserStorage()?.removeItem("twiggy-token");
     let active = true;
     void (async () => {
       try {
-        const result = await api<{ user: UserProfile }>("/api/profile");
+        const { user } = await api<{ user: UserProfile }>("/api/profile");
         if (!active) return;
-        setProfile(result.user);
-        setAuthenticated(true);
-        setSessionChecked(true);
-        await Promise.all([refreshCart(), refreshOrders(), loadDiscovery(result.user)]);
+        const [history] = await Promise.all([
+          api<{ sessions: ChatSessionSummary[] }>("/api/chat"),
+          refreshCart(),
+          refreshOrders(),
+        ]);
+        if (!active) return;
+        const saved = browserStorage()?.getItem("twiggy-session");
+        const selected = history.sessions.find(session => session.id === saved);
+        if (saved && !selected) browserStorage()?.removeItem("twiggy-session");
+        setSessionId(selected?.id ?? history.sessions[0]?.id ?? "");
+        setProfile(user);
+        setStartup("ready");
+        void loadDiscovery(user);
       } catch {
-        if (active) {
-          setSessionChecked(true);
-        }
+        if (active) setStartup("failed");
       }
     })();
     return () => { active = false; };
-  }, [api, loadDiscovery, refreshCart, refreshOrders]);
-
-  useEffect(() => {
-    if (!authenticated || profile) return;
-    let active = true;
-    void (async () => {
-      try {
-        const result = await api<{ user: UserProfile }>("/api/profile");
-        if (!active) return;
-        setProfile(result.user);
-        setSessionChecked(true);
-        await Promise.all([refreshCart(), refreshOrders(), loadDiscovery(result.user)]);
-      } catch {
-        if (active) {
-          browserStorage()?.removeItem("twiggy-session");
-          setAuthenticated(false);
-          setSessionChecked(true);
-          setSessionId("");
-          setMessages([]);
-          setTrace([]);
-          setActivity([]);
-          setPreview(null);
-          setProfile(null);
-        }
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [api, authenticated, loadDiscovery, profile, refreshCart, refreshOrders]);
+  }, [api, startup, loginRequired, loadDiscovery, refreshCart, refreshOrders]);
 
   useEffect(() => {
     if (!authenticated || !sessionId) return;
@@ -777,21 +771,7 @@ function DinerSession({ onSignOut }: { onSignOut: () => void }) {
           body: JSON.stringify(body),
         }),
       );
-      browserStorage()?.removeItem("twiggy-session");
-      setSessionId("");
-      setMessages([]);
-      setTrace([]);
-      setActivity([]);
-      setPreview(null);
-      setNotifications([]);
-      setToastNotification(null);
-      setNotificationsOpen(false);
-      orderStatusesRef.current.clear();
-      ordersInitializedRef.current = false;
-      setChatError("");
-      setHistoryOpen(false);
-      setAuthenticated(true);
-      setSessionChecked(false);
+      setLoginRequired(false);
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : "Sign-in failed.");
     } finally {
@@ -1222,8 +1202,7 @@ function DinerSession({ onSignOut }: { onSignOut: () => void }) {
       });
     };
     try {
-      const response = await fetch("/api/chat", {
-        signal: requests.signal,
+      const response = await protectedFetch("/api/chat", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1417,7 +1396,18 @@ function DinerSession({ onSignOut }: { onSignOut: () => void }) {
 
   const signupCityPack = getCityPack(city);
 
-  if (!sessionChecked) {
+  if (startup === "failed") {
+    return (
+      <main className="auth-page">
+        <div role="alert">
+          <p>We couldn’t load your account, cart or orders. Please try again.</p>
+          <button className="primary-button" onClick={() => setStartup("loading")}>Retry</button>
+        </div>
+      </main>
+    );
+  }
+
+  if (!loginRequired && startup === "loading") {
     return <main className="auth-page" aria-busy="true"><p>Loading your Twiggy session…</p></main>;
   }
 
