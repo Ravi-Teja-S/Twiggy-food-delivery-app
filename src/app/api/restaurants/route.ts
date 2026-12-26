@@ -1,11 +1,12 @@
 import { z } from "zod";
-import { searchRestaurants } from "@/lib/commerce";
+import { getFeaturedMenus, searchRestaurants } from "@/lib/commerce";
 import { withUser } from "@/lib/api-handler";
 import { HttpError } from "@/lib/http";
 
 export const runtime = "nodejs";
 
 const querySchema = z.object({
+  includeMenus: z.literal("featured").optional(),
   city: z.string().trim().min(1).optional(),
   cuisine: z.string().trim().min(1).optional(),
   q: z.string().trim().min(1).max(120).optional(),
@@ -21,10 +22,9 @@ export const GET = withUser(async (request, user) => {
   if (!parsed.success) {
     throw new HttpError(400, "Invalid restaurant search filters.");
   }
-  return Response.json({
-    restaurants: await searchRestaurants(user, {
-      ...parsed.data,
-      query: parsed.data.q,
-    }),
-  });
+  const { includeMenus, ...filters } = parsed.data;
+  const restaurants = await searchRestaurants(user, { ...filters, query: filters.q });
+  if (!includeMenus) return Response.json({ restaurants });
+  const menus = await getFeaturedMenus(restaurants, user);
+  return Response.json({ restaurants, menus }, { headers: { "Cache-Control": "private, no-store" } });
 });

@@ -441,6 +441,37 @@ export async function searchRestaurants(
   return results.sort((left, right) => left.etaMinutes - right.etaMinutes || right.rating - left.rating);
 }
 
+export async function getFeaturedMenus(
+  restaurants: Awaited<ReturnType<typeof searchRestaurants>>,
+  profile: AuthenticatedUser,
+) {
+  const featured = [...restaurants]
+    .sort((a, b) => b.rating - a.rating || a.etaMinutes - b.etaMinutes)
+    .slice(0, 24);
+  if (!featured.length) return [];
+
+  // Search filters select restaurants. Recommendations use their full menus.
+  const { rows } = await query<DishRow>(
+    `SELECT id, restaurant_id, name, veg_type, jain_friendly, spice_level,
+            allergens, price, prep_minutes, rating
+     FROM dishes WHERE restaurant_id = ANY($1::text[]) ORDER BY restaurant_id, id`,
+    [featured.map(({ id }) => id)],
+  );
+  const groups = new Map<string, Dish[]>();
+  for (const row of rows) {
+    const dishes = groups.get(row.restaurant_id) ?? [];
+    dishes.push(mapDish(row));
+    groups.set(row.restaurant_id, dishes);
+  }
+  return featured.map((restaurant) => ({
+    restaurant,
+    dishes: (groups.get(restaurant.id) ?? []).map((dish) => ({
+      ...dish,
+      orderability: evaluateDishOrderability(dish, profile),
+    })),
+  }));
+}
+
 export async function getMenu(restaurantId: string, profile: AuthenticatedUser) {
   const restaurant = await findRestaurantById(restaurantId);
   if (!restaurant) {

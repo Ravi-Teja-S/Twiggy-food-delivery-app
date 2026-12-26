@@ -530,11 +530,11 @@ export default function GenieApp() {
       setDiscoveryBusy(true);
       setDiscoveryError("");
       try {
-        const searchParams = new URLSearchParams({ maxPrice: "100000" });
+        const searchParams = new URLSearchParams({ maxPrice: "100000", includeMenus: "featured" });
         if (queryText.trim()) {
           searchParams.set("q", queryText.trim());
         }
-        const result = await api<{ restaurants: RestaurantResult[] }>(
+        const result = await api<{ restaurants: RestaurantResult[]; menus: MenuResponse[] }>(
           `/api/restaurants?${searchParams.toString()}`,
         );
         if (requestId !== discoveryRequestRef.current) return;
@@ -543,15 +543,8 @@ export default function GenieApp() {
         );
         setRestaurants(rankedRestaurants);
 
-        const featuredRestaurants = rankedRestaurants.slice(0, 24);
-        const menus = await Promise.all(
-          featuredRestaurants.map((restaurant) =>
-            api<MenuResponse>(`/api/restaurants/${encodeURIComponent(restaurant.id)}/menu`),
-          ),
-        );
-        if (requestId !== discoveryRequestRef.current) return;
-        const restaurantById = new Map(featuredRestaurants.map((restaurant) => [restaurant.id, restaurant]));
-        const dishes = menus.flatMap((menu) => {
+        const restaurantById = new Map(rankedRestaurants.map((restaurant) => [restaurant.id, restaurant]));
+        const dishes = result.menus.flatMap((menu) => {
           const restaurant = restaurantById.get(menu.restaurant.id);
           if (!restaurant) {
             return [];
