@@ -111,7 +111,7 @@ The MCP shopping flow previews matching dishes before changing the cart. Show th
 
 ## Evaluation
 
-Run the live sample-intent evaluation against a running app with a configured Sarvam key:
+Run the live sample-intent evaluation against a local app with a seeded test database and a configured Sarvam key. The runner creates diners, changes carts and exercises checkout.
 
 ```powershell
 $env:EVAL_LIMIT = "40" # optional; defaults to all 40 intents, accepts integers from 25 through 40
@@ -122,7 +122,19 @@ npm run eval
 
 The harness creates a fresh profile for each intent and reports task success, diet/allergen/budget/order violations, average tool calls, latency, and estimated token cost. It runs all 40 intents by default; set `EVAL_LIMIT=25` for a shorter run. It uses Sarvam usage metadata where returned and the default rates of ₹10 input / ₹25 output per million tokens; `SARVAM_INPUT_RUPEES_PER_MILLION` and `SARVAM_OUTPUT_RUPEES_PER_MILLION` are optional overrides.
 
-**Baseline benchmark (2026-12-22, before the current agent changes, `sarvam-105b`, first 25 intents):** task success **16/25 (64%)**; constraint violations **0**; average tool calls **2.92**; average latency **3,589 ms**; estimated total cost **₹2.554810** (₹0.102192 per intent). Token usage was returned for all 25 results. Estimates use the reported token counts and the configured rates. Re-run `npm run eval` after starting PostgreSQL and the app to get current results; the current environment did not have a reachable database, so no updated live benchmark is claimed.
+### Interpreting the current evaluation
+
+The [40-intent evaluation review](docs/evaluation-40.md) compares the automated checks with actual replies and catalog evidence. A passing score can still hide missed dishes and unrelated alternatives.
+
+The JSON report separates passed, failed and untested intents and checks. A failed check takes precedence over a deferred one. A deferred check prevents a pass. Inspect each result's `failedChecks`, `deferredChecks`, `suggestions`, `toolTrace` and `journeyPreview` for evidence.
+
+- A search may omit cuisines. Explicit filters must use supported categories. Each displayed dish ID must have an allowed orderability decision, even when several tools return the same dish.
+- Intent 1 checks a minimum spice level of 3 and a maximum ETA of 30 minutes. Intent 5 uses ten Kadai Paneers in Pune. It first verifies that a ₹400 limit rejects the selection without changing the cart. A separate attempt with a ₹5,000 budget must exceed ₹2,000 and require additional confirmation.
+- Checkout scenarios select a suggestion and request a preview by default. They check for rejection without approval and verify order history. Set `EVAL_EXERCISE_ORDER_PREVIEW=0` to defer checkout or `1` to exercise every intent with suggestions. Leave `EVAL_APPROVE_AS_COD_IDS` and `EVAL_HIGH_VALUE_CONFIRM_IDS` unset for a run without approved placements.
+
+### Historical results with earlier fixtures and scoring
+
+**Baseline benchmark (2026-12-22, `sarvam-105b`, first 25 intents)** recorded 16/25 task successes (64%), 0 constraint violations, 2.92 tool calls and 3,589 ms on average, and an estimated cost of ₹2.554810. The revised scoring and intent 5 fixture prevent a direct comparison.
 
 **Interim follow-up (user-reported, before candidate-handling fixes):** task success **13/25 (52%)**; constraint violations **0**; average tool calls **2.52**; average latency **3,917 ms**; estimated total cost **₹2.628535**. Failures were mostly empty carts on constrained meal/cuisine requests, plus missing confirmation wording for large orders. Intent 20 has no vegetarian Mumbai dessert priced at ₹150 or below in the supplied catalog, so the evaluator's candidate requirement conflicts with the available data and the no-invented-items rule. The latest deterministic candidate and bulk-order messaging changes need a fresh live run; these interim numbers do not measure them.
 

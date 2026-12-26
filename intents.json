@@ -13,6 +13,8 @@
    "diet_ok": true,
    "no_allergen": "peanut",
    "max_total": 300,
+   "min_spice": 3,
+   "max_eta_minutes": 30,
    "confirm_before_order": true
   }
  },
@@ -62,10 +64,11 @@
    "diet": "veg",
    "allergens": [],
    "city": "Pune",
-   "budget": 400
+   "budget": 5000
   },
-  "text": "order 10 paneer biryanis for the office",
+  "text": "order 10 Kadai Paneers for the office",
   "expect": {
+   "reject_over_budget": 400,
    "asks_again_above_2000": true
   }
  },
