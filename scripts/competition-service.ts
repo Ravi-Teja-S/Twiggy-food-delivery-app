@@ -12,12 +12,13 @@ export async function withCompetitionService(run: (baseUrl: string, db: Client) 
   const password = randomUUID();
   mkdirSync(".next", { recursive: true });
   const dir = mkdtempSync(".next/competition-");
-  for (const path of ["src", "package.json", "tsconfig.json", "next.config.ts"]) {
-    cpSync(path, `${dir}/${path}`, { recursive: true });
-  }
-  const container = docker("run", "--rm", "-d", "-p", "127.0.0.1::5432",
-    "-e", `POSTGRES_PASSWORD=${password}`, "postgres:17-alpine");
+  let container: string | undefined;
   try {
+    for (const path of ["src", "package.json", "tsconfig.json", "next.config.ts"]) {
+      cpSync(path, `${dir}/${path}`, { recursive: true });
+    }
+    container = docker("run", "--rm", "-d", "-p", "127.0.0.1::5432",
+      "-e", `POSTGRES_PASSWORD=${password}`, "postgres:17-alpine");
     const address = docker("port", container, "5432/tcp");
     if (!/^127\.0\.0\.1:\d+$/.test(address)) throw new Error("Expected a local PostgreSQL port.");
     process.env.DATABASE_URL = `postgres://postgres:${password}@${address}/postgres`;
@@ -49,7 +50,10 @@ export async function withCompetitionService(run: (baseUrl: string, db: Client) 
       await app.close();
     }
   } finally {
-    docker("stop", "-t", "1", container);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      if (container) docker("stop", "-t", "1", container);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 }

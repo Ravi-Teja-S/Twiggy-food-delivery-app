@@ -18,3 +18,20 @@ export async function requestEvalToken(baseUrl: string, profile: unknown): Promi
   }
   return body.token;
 }
+
+export function evaluationRest(baseUrl: string, token: string) {
+  return async function rest(path: string, method = "GET", input?: unknown, status?: number) {
+    const response = await fetch(`${baseUrl}/api/${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      credentials: "omit",
+      ...(input !== undefined && { body: JSON.stringify(input) }),
+    });
+    const body = await response.json();
+    if (status === undefined ? !response.ok : response.status !== status) {
+      const message = typeof body?.error === "string" ? body.error : response.statusText;
+      throw new Error(`${method} /api/${path} returned ${response.status}: ${message}`);
+    }
+    return body;
+  };
+}

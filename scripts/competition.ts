@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { postEvalProfile, requestEvalToken } from "./eval-http.js";
+import { evaluationRest, postEvalProfile, requestEvalToken } from "./eval-http.js";
 import { withCompetitionService } from "./competition-service.js";
 
 const profile = { diet: "veg", city: "Pune", allergens: ["milk"], budget: 750 };
@@ -30,13 +30,7 @@ await withCompetitionService(async (baseUrl, db) => {
     const listed = await client.listTools();
     for (const name of tools) assert.ok(listed.tools.some(tool => tool.name === name), name);
 
-    async function rest(path: string, method = "GET", input?: unknown, status = 200) {
-      const response = await fetch(baseUrl + "/api/" + path, {
-        method, headers, credentials: "omit", ...(input !== undefined && { body: JSON.stringify(input) }),
-      });
-      assert.equal(response.status, status, `${method} ${path} returned ${response.status}`);
-      return response.json();
-    }
+    const rest = evaluationRest(baseUrl, token);
     async function call(name: string, args: Record<string, unknown> = {}, error?: RegExp): Promise<Record<string, unknown>> {
       const result = await client.callTool({ name, arguments: args });
       if (error) {
@@ -53,7 +47,11 @@ await withCompetitionService(async (baseUrl, db) => {
     assert.deepEqual({ diet: user.diet, city: user.city, allergens: user.allergens, budget: user.budget },
       { ...profile, diet });
     for (const key of ["address", "latitude", "longitude"]) assert.equal(user[key], undefined);
-    return { token, id: user.id, rest, call };
+    async function rejectApproval(input: { confirmationId: unknown }, reason: RegExp) {
+      await call("place_order", input, reason);
+      await rest("orders/place", "POST", input, 409);
+    }
+    return { token, id: user.id, rest, call, rejectApproval };
   }
 
   try {
@@ -97,21 +95,18 @@ await withCompetitionService(async (baseUrl, db) => {
     // Age only this preview in the disposable database, avoiding a ten-minute sleep.
     await db.query("UPDATE order_confirmations SET expires_at = now() - interval '1 minute' WHERE id = $1",
       [expired.confirmationId]);
-    await a.call("place_order", approved(expired.confirmationId), /expired/);
-    await a.rest("orders/place", "POST", approved(expired.confirmationId), 409);
+    await a.rejectApproval(approved(expired.confirmationId), /expired/);
 
     const changed = await a.call("preview_order");
     await a.call("add_to_cart", { dishId: "rice" });
-    await a.call("place_order", approved(changed.confirmationId), /changed/);
-    await a.rest("orders/place", "POST", approved(changed.confirmationId), 409);
+    await a.rejectApproval(approved(changed.confirmationId), /changed/);
     const preview = await a.call("preview_order");
     assert.deepEqual(preview.deliveryLocation, { address: "", city: "Pune", hasPin: false });
     assert.equal(preview.totalAmount, 200);
     const approval = approved(preview.confirmationId);
     await a.call("place_order", { confirmationId: preview.confirmationId }, /deliveryConfirmed/i);
     // B has the same items and total, but cannot use A's approval.
-    await b.call("place_order", approval, /invalid/);
-    await b.rest("orders/place", "POST", approval, 409);
+    await b.rejectApproval(approval, /invalid/);
     assert.deepEqual((await a.rest("orders")).orders, []);
     assert.deepEqual((await b.rest("orders")).orders, []);
 
@@ -120,8 +115,7 @@ await withCompetitionService(async (baseUrl, db) => {
     assert.equal(order.totalAmount, 200);
     const orderId = order.id;
     assert.ok(typeof orderId === "string" && orderId);
-    await a.call("place_order", approval, /already used/);
-    await a.rest("orders/place", "POST", approval, 409);
+    await a.rejectApproval(approval, /already used/);
     await b.call("track_order", { orderId }, /Order not found/);
     await b.call("cancel_order", { orderId }, /Order not found/);
     for (const method of ["GET", "DELETE"]) await b.rest(`orders/${orderId}`, method, undefined, 404);

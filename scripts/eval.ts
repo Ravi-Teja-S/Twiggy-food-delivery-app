@@ -1,4 +1,4 @@
-import { postEvalProfile, requestEvalToken } from "./eval-http.js";
+import { evaluationRest, postEvalProfile, requestEvalToken } from "./eval-http.js";
 import nextEnv from "@next/env";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -153,19 +153,6 @@ function summarizeToolTrace(events: EvalEvent[]) {
   });
 }
 
-async function requestJson(url: string, init?: RequestInit): Promise<unknown> {
-  const response = await fetch(url, init);
-  const body: unknown = await response.json();
-  if (!response.ok) {
-    const message =
-      typeof body === "object" && body !== null && "error" in body && typeof body.error === "string"
-        ? body.error
-        : response.statusText;
-    throw new Error(`${url} returned ${response.status}: ${message}`);
-  }
-  return body;
-}
-
 async function readSse(response: Response): Promise<EvalEvent[]> {
   if (!response.ok) {
     const body = await response.text();
@@ -200,6 +187,7 @@ async function readSse(response: Response): Promise<EvalEvent[]> {
 async function runIntent(intent: z.infer<typeof intentSchema>) {
   const startedAt = Date.now();
   const token = await requestEvalToken(baseUrl, intent.profile);
+  const rest = evaluationRest(baseUrl, token);
   const chatResponse = await fetch(`${baseUrl}/api/chat`, {
     method: "POST",
     headers: {
@@ -237,13 +225,9 @@ async function runIntent(intent: z.infer<typeof intentSchema>) {
   const promptTokens = typeof metrics?.promptTokens === "number" ? metrics.promptTokens : 0;
   const completionTokens = typeof metrics?.completionTokens === "number" ? metrics.completionTokens : 0;
   const latencyMs = typeof metrics?.latencyMs === "number" ? metrics.latencyMs : Date.now() - startedAt;
-  let cartResponse = await requestJson(`${baseUrl}/api/cart`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  let cartResponse = await rest("cart");
   let cart = cartResponseSchema.parse(cartResponse).cart;
-  const ordersBeforeResponse = await requestJson(`${baseUrl}/api/orders`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const ordersBeforeResponse = await rest("orders");
   const ordersBeforeApproval = orderListSchema.parse(ordersBeforeResponse);
   const suggestions = events.flatMap((event) =>
     event.type === "text" && Array.isArray(event.suggestions)
@@ -266,44 +250,28 @@ async function runIntent(intent: z.infer<typeof intentSchema>) {
   if (exerciseOrderPreview && suggestions[0]) {
     try {
       const quantity = quantityOverrides.get(intent.id) ?? quantityFromIntent(intent.text);
-      const cartBeforeButtonSelection = cartResponseSchema.parse(await requestJson(`${baseUrl}/api/cart`, {
-        headers: { Authorization: `Bearer ${token}` },
-      })).cart;
+      const cartBeforeButtonSelection = cartResponseSchema.parse(await rest("cart")).cart;
       cartEmptyBeforeButtonSelection = cartBeforeButtonSelection.items.length === 0;
       if (!cartEmptyBeforeButtonSelection) {
         throw new Error("The cart was not empty before simulating a dish-button selection.");
       }
-      cartResponse = await requestJson(`${baseUrl}/api/cart`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          dishId: suggestions[0].id,
-          quantity,
-          ...(intent.profile.budget === undefined ? {} : { budgetLimit: intent.profile.budget }),
-        }),
+      cartResponse = await rest("cart", "POST", {
+        dishId: suggestions[0].id,
+        quantity,
+        ...(intent.profile.budget === undefined ? {} : { budgetLimit: intent.profile.budget }),
       });
       cart = cartResponseSchema.parse(cartResponse).cart;
-      journeyPreview = await requestJson(`${baseUrl}/api/orders/preview`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify(intent.profile.budget === undefined ? {} : { budgetLimit: intent.profile.budget }),
-      }) as Record<string, unknown>;
+      journeyPreview = await rest("orders/preview", "POST", intent.profile.budget === undefined ? {} : { budgetLimit: intent.profile.budget }) as Record<string, unknown>;
       if (approveAsCodIds.has(intent.id)) {
         const confirmationId = journeyPreview.confirmationId;
         if (typeof confirmationId !== "string") throw new Error("Preview did not return a confirmation ID.");
-        await requestJson(`${baseUrl}/api/orders/place`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-          body: JSON.stringify({ confirmationId, deliveryConfirmed: true, highValueConfirmed: highValueConfirmedIds.has(intent.id) }),
-        });
+        await rest("orders/place", "POST", { confirmationId, deliveryConfirmed: true, highValueConfirmed: highValueConfirmedIds.has(intent.id) });
       }
     } catch (error) {
       journeyError = error instanceof Error ? error.message : "Could not select a suggestion and prepare its preview.";
     }
   }
-  const orderResponse = await requestJson(`${baseUrl}/api/orders`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const orderResponse = await rest("orders");
   const orders = orderListSchema.parse(orderResponse);
 
   const user: AuthenticatedUser = {
