@@ -326,7 +326,7 @@ function watchAppearance(refresh: () => void) {
 
 export default function GenieApp() {
   const deviceDark = useSyncExternalStore(watchAppearance, () => window.matchMedia(darkQuery).matches, () => false);
-  const [authenticated, setAuthenticated] = useState(true);
+  const [authenticated, setAuthenticated] = useState(false);
   const [sessionChecked, setSessionChecked] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [authMode, setAuthMode] = useState<"login" | "signup">("signup");
@@ -577,9 +577,22 @@ export default function GenieApp() {
 
   useEffect(() => {
     window.localStorage.removeItem("twiggy-token");
-    if (!authenticated) {
-      return;
-    }
+    let active = true;
+    void api<{ user: UserProfile }>("/api/profile")
+      .then(() => {
+        if (active) {
+          setAuthenticated(true);
+          setSessionChecked(true);
+        }
+      })
+      .catch(() => {
+        if (active) setSessionChecked(true);
+      });
+    return () => { active = false; };
+  }, [api]);
+
+  useEffect(() => {
+    if (!authenticated) return;
     let active = true;
     void (async () => {
       try {

@@ -13,9 +13,10 @@ The Next.js deployment hosts the UI, JSON APIs, Genie chat stream, and stateless
 
 ## Identity and isolation
 
-- Signup stores a bcrypt password hash and issues a signed JWT. Login verifies the hash and issues the same bearer-token format.
-- `POST /api/eval/token` creates a fresh, random user for each evaluation profile and returns a JWT. This endpoint exists for the challenge harness; it is not intended as unrestricted production account creation.
-- REST and MCP requests resolve the user from `Authorization: Bearer ...`. Commerce functions receive the authenticated user or user ID; cart, order, and chat-session queries scope records by that identity.
+- Signup stores a bcrypt password hash and creates a persistent, opaque `WEB` session in an `HttpOnly`, `SameSite=Lax` cookie (`Secure` in production). Login creates the same browser session; sign-out revokes the session and expires the cookie.
+- `POST /api/eval/token` creates a fresh, random user for each evaluation profile and returns an opaque `MCP` bearer credential. This endpoint exists for the challenge harness; it is not intended as unrestricted production account creation.
+- Browser REST requests authenticate with the `WEB` cookie; explicit REST bearer credentials remain supported. Cookie-authenticated mutations require a same-origin request. MCP requests require an explicit bearer header and never authenticate from the browser cookie.
+- Commerce functions receive the authenticated user or user ID; cart, order, and chat-session queries scope records by that identity.
 - The database enforces one active cart per user, references users on commerce records, and stores chat sessions with their owning user.
 - Genie turns and chat confirmations use a PostgreSQL advisory lock scoped to the authenticated user. This serializes turns across chat windows and server instances so two model responses cannot edit the same cart from stale context.
 - `user_shopping_state` stores structured constraints for the user's active shopping cycle. Budget, requested diet, allergens, spice, and ETA constraints are shared across conversations and cleared after order placement. Saved profile diet and allergens remain hard constraints.
