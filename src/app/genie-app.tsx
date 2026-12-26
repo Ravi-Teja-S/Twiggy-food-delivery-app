@@ -513,13 +513,19 @@ export default function GenieApp() {
     [token],
   );
 
+  const cartRequestRef = useRef(0);
   const refreshCart = useCallback(async () => {
+    const requestId = ++cartRequestRef.current;
     const result = await api<{ cart: Cart }>("/api/cart");
+    if (requestId !== cartRequestRef.current) return;
     setCart(result.cart);
   }, [api]);
 
+  const ordersRequestRef = useRef(0);
   const refreshOrders = useCallback(async () => {
+    const requestId = ++ordersRequestRef.current;
     const result = await api<{ orders: Order[] }>("/api/orders");
+    if (requestId !== ordersRequestRef.current) return;
     syncOrderNotifications(result.orders);
     setOrders(result.orders);
   }, [api, syncOrderNotifications]);
@@ -653,17 +659,41 @@ export default function GenieApp() {
     return () => window.removeEventListener("resize", resetPositionForMobile);
   }, []);
 
+  const hasActiveOrders = orders.some(({ status }) => status !== "DELIVERED" && status !== "CANCELLED");
   useEffect(() => {
-    if (!token || !profile) {
-      return;
-    }
-    const timer = window.setInterval(() => {
-      void refreshOrders().catch((error: unknown) => {
+    if (!token || !profile) return;
+    let stopped = false;
+    let pending = false;
+    let timer: number;
+    const schedule = () => {
+      if (!stopped && !document.hidden) {
+        timer = window.setTimeout(poll, hasActiveOrders ? 10_000 : 60_000);
+      }
+    };
+    async function poll() {
+      if (stopped || pending || document.hidden) return;
+      pending = true;
+      try {
+        await refreshOrders();
+      } catch (error) {
         setChatError(error instanceof Error ? error.message : "Could not refresh order status.");
-      });
-    }, 10_000);
-    return () => window.clearInterval(timer);
-  }, [profile, refreshOrders, token]);
+      } finally {
+        pending = false;
+        schedule();
+      }
+    }
+    function visibilityChanged() {
+      window.clearTimeout(timer);
+      if (!document.hidden) void poll();
+    }
+    schedule();
+    document.addEventListener("visibilitychange", visibilityChanged);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", visibilityChanged);
+    };
+  }, [hasActiveOrders, profile, refreshOrders, token]);
 
   async function submitAuth(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -1110,7 +1140,10 @@ export default function GenieApp() {
         "done",
         paymentMethod === "cod" ? "Payment due on delivery." : "Demo payment completed; no real charge was made.",
       );
-      await Promise.all([refreshCart(), refreshOrders()]);
+      // The committed order is already in state. A stale poll must not overwrite it.
+      ordersRequestRef.current += 1;
+      cartRequestRef.current += 1;
+      setCart(null);
       setView("orders");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Checkout could not be completed.";

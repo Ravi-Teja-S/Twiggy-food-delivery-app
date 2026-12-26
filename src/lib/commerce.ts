@@ -170,13 +170,11 @@ function restaurantIsOpen(restaurant: Pick<Restaurant, "isOpen" | "openHours">):
     : currentMinutes >= openingMinutes || currentMinutes < closingMinutes;
 }
 
-async function findRestaurantById(id: string): Promise<Restaurant | null> {
-  const result = await query<RestaurantRow>(
-    `SELECT id, name, city, cuisine, description, latitude, longitude, rating,
+async function findRestaurantById(id: string, client?: PoolClient): Promise<Restaurant | null> {
+  const sql = `SELECT id, name, city, cuisine, description, latitude, longitude, rating,
             open_hours, is_open, price_band
-     FROM restaurants WHERE id = $1`,
-    [id],
-  );
+     FROM restaurants WHERE id = $1`;
+  const result = client ? await client.query<RestaurantRow>(sql, [id]) : await query<RestaurantRow>(sql, [id]);
   const row = result.rows[0];
   return row ? mapRestaurant(row) : null;
 }
@@ -965,7 +963,7 @@ export async function placeOrder(
       throw new HttpError(409, `The cart exceeds your requested budget of ₹${state.budgetLimit}.`);
     }
 
-    const restaurant = await findRestaurantById(cartRecord.restaurant_id);
+    const restaurant = await findRestaurantById(cartRecord.restaurant_id, client);
     if (!restaurant || !restaurantIsOpen(restaurant)) {
       throw new HttpError(409, "This restaurant is closed and cannot take orders.");
     }
@@ -1002,13 +1000,20 @@ export async function placeOrder(
          VALUES ($1, $2, $3, 'PLACED', $4, $5, $6)`, values,
       );
     }
-    for (const item of cart.items) {
-      await client.query(
-        `INSERT INTO order_items (id, order_id, dish_id, dish_name, unit_price, quantity)
-         VALUES ($1, $2, $3, $4, $5, $6)`,
-        [randomUUID(), orderId, item.id, item.name, item.price, item.quantity],
-      );
-    }
+    await client.query(
+      `INSERT INTO order_items (id, order_id, dish_id, dish_name, unit_price, quantity)
+       SELECT item_id, $1::uuid, dish_id, dish_name, price, quantity
+       FROM unnest($2::uuid[], $3::text[], $4::text[], $5::int[], $6::int[])
+         AS items(item_id, dish_id, dish_name, price, quantity)`,
+      [
+        orderId,
+        cart.items.map(() => randomUUID()),
+        cart.items.map((item) => item.id),
+        cart.items.map((item) => item.name),
+        cart.items.map((item) => item.price),
+        cart.items.map((item) => item.quantity),
+      ],
+    );
     await client.query("UPDATE carts SET status = 'CHECKED_OUT', updated_at = now() WHERE id = $1", [cart.id]);
     await client.query("UPDATE order_confirmations SET used_at = now() WHERE id = $1", [confirmation.id]);
     await client.query(

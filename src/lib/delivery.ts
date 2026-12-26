@@ -135,6 +135,7 @@ export async function estimateTravelMinutes(
         return fallback;
       }
       const { latitude, longitude } = restaurant;
+      const started = performance.now();
       const response = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
         method: "POST",
         headers: {
@@ -152,6 +153,8 @@ export async function estimateTravelMinutes(
         redirect: "error",
         cache: "no-store",
         signal: AbortSignal.timeout(4_000),
+      }).finally(() => {
+        console.info("twiggy.routes.fetch", { ms: Math.round(performance.now() - started) });
       });
 
       if (!response.ok) {
