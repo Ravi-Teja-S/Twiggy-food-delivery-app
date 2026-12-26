@@ -152,6 +152,10 @@ type PaymentSummary = {
 };
 const cities = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"];
 
+function isPreviewExpired(preview: Preview): boolean {
+  return Date.parse(preview.expiresAt) <= Date.now();
+}
+
 function approvalMessage(text: string): boolean {
   return /^(?:yes|y|yeah|yep|confirm|confirm order|place it|go ahead|proceed|do it|haan|ha)[.!]*$/i.test(
     text.trim(),
@@ -392,8 +396,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
   const [historyBusy, setHistoryBusy] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [activityExpanded, setActivityExpanded] = useState(false);
-  const [noticeVisible, setNoticeVisible] = useState(false);
-  const [noticeExpanded, setNoticeExpanded] = useState(false);
+  const [noticePhase, setNoticePhase] = useState<"collapsed" | "expanded" | "hidden">("collapsed");
   const [trace, setTrace] = useState<TraceItem[]>([]);
   const [activity, setActivity] = useState<ActivityItem[]>([]);
   const [cart, setCart] = useState<Cart | null>(null);
@@ -671,11 +674,17 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, trace]);
 
+  function toggleHistory() {
+    if (!historyOpen) {
+      setHistoryBusy(true);
+      setHistoryError("");
+    }
+    setHistoryOpen(!historyOpen);
+  }
+
   useEffect(() => {
     if (!historyOpen || !authenticated) return;
     let active = true;
-    setHistoryBusy(true);
-    setHistoryError("");
     void api<{ sessions: ChatSessionSummary[] }>("/api/chat")
       .then((result) => { if (active) setChatSessions(result.sessions); })
       .catch((error: unknown) => {
@@ -687,10 +696,8 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
 
   useEffect(() => {
     if (!profile?.city) return;
-    setNoticeVisible(true);
-    setNoticeExpanded(false);
-    const expandTimer = window.setTimeout(() => setNoticeExpanded(true), 750);
-    const dismissTimer = window.setTimeout(() => setNoticeVisible(false), 4_500);
+    const expandTimer = window.setTimeout(() => setNoticePhase("expanded"), 750);
+    const dismissTimer = window.setTimeout(() => setNoticePhase("hidden"), 4_500);
     return () => {
       window.clearTimeout(expandTimer);
       window.clearTimeout(dismissTimer);
@@ -1015,6 +1022,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     const { user } = await api<{ user: UserProfile }>("/api/profile", {
       method: "PATCH", body: JSON.stringify(changes),
     });
+    if (user.city !== profile?.city) setNoticePhase("collapsed");
     setProfile(user);
     if (!destination && accountTab !== "preferences") return;
     setPreview(null);
@@ -1101,7 +1109,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
       setPaymentError("Please explicitly approve this order above ₹2,000 before continuing.");
       return;
     }
-    if (Date.parse(preview.expiresAt) <= Date.now()) {
+    if (isPreviewExpired(preview)) {
       setPreview(null);
       setPaymentError("Preview expired. Review your order again.");
       return;
@@ -1719,8 +1727,8 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
               ) : <div className="city-hero-art city-hero-art-neutral" aria-hidden="true" />}
             </section>
 
-            {noticeVisible && (
-              <div className={`city-toast${noticeExpanded ? " is-expanded" : ""}`} aria-live="polite">
+            {noticePhase !== "hidden" && (
+              <div className={`city-toast${noticePhase === "expanded" ? " is-expanded" : ""}`} aria-live="polite">
                 <CityNotice pack={cityPack}>
                   <strong>Good food, your way</strong>
                   <span>Your city sets the scene. Your preferences shape every recommendation.</span>
@@ -2202,7 +2210,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
             onPointerUp={() => { dragOffsetRef.current = null; }}
             onPointerCancel={() => { dragOffsetRef.current = null; }}
           >
-            <button className={`widget-brand widget-brand-trigger${historyOpen ? " history-open" : ""}`} onClick={() => setHistoryOpen((open) => !open)} aria-label={historyOpen ? "Close conversation history" : "Open conversation history"} aria-expanded={historyOpen}>
+            <button className={`widget-brand widget-brand-trigger${historyOpen ? " history-open" : ""}`} onClick={toggleHistory} aria-label={historyOpen ? "Close conversation history" : "Open conversation history"} aria-expanded={historyOpen}>
               <span className="genie-orb"><span className="genie-logo-spark" aria-hidden="true">✦</span><svg className="genie-logo-sidebar" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.25" y="2.5" width="15.5" height="15" rx="3" /><path d="M7.2 2.8v14.4M4.7 6h.1M4.7 9h.1" /></svg></span><span className="widget-brand-copy"><strong>Genie</strong><small>Your Twiggy food assistant</small></span><span className="widget-live-dot" />
             </button>
             <div className="widget-controls">
