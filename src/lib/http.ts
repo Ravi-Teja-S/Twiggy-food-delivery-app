@@ -35,10 +35,46 @@ export function requireUser(
 }
 
 export async function readJson<T>(request: Request, schema: { parse(value: unknown): T }): Promise<T> {
+  const maxBytes = 64 * 1024;
+  const declaredLength = request.headers.get("content-length");
+  if (declaredLength && Number(declaredLength) > maxBytes) {
+    throw new HttpError(413, "Request body is too large.");
+  }
+
+  const reader = request.body?.getReader();
+  if (!reader) {
+    throw new HttpError(400, "Request body must be valid JSON.");
+  }
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        throw new HttpError(413, "Request body is too large.");
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(400, "Request body must be valid JSON.");
+  }
+
   let body: unknown;
   try {
-    body = await request.json();
-  } catch {
+    const bytes = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
     throw new HttpError(400, "Request body must be valid JSON.");
   }
   return schema.parse(body);

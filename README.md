@@ -2,6 +2,12 @@
 
 Twiggy Genie is a food-ordering app with a guarded commerce API, a remote MCP server, and a streaming chat agent. Genie and third-party MCP clients use the same commerce operations. The included catalog contains 120 restaurants, 3,000 dishes, and 40 sample intents across Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, and Pune.
 
+## Design system
+
+The shared visual tokens live in `src/design-system/tokens.css`; city identity and artwork are modeled as `CityPack`s in `src/design-system/cities/`. The current profile or signup city selects the pack, and its native-script greeting appears in the storefront hero. Its doodle background is used as a subtle, repeating wallpaper behind the full page. In-progress orders lead the Orders page, and the newest delivered order stays there until a newer order is placed; older delivered and cancelled orders are tucked into a collapsed past-orders section. Order progress pairs its current step with city artwork and 50 stage-specific messages. Shared layout, controls, and semantic colors remain consistent; cards and commerce content stay on clean surfaces. Unknown cities and absent artwork slots use the neutral shared layout.
+
+City artwork is statically imported from `images/<City>/` and mapped by role in `packs.ts`; the existing `images/Bangalore/` folder supplies the Bengaluru pack. Keep the asset filenames and registry aligned when replacing or adding artwork. Reusable city components include the identity ribbon, dividers, empty states, callouts, and order-progress tracker. The tracker renders the current server status only; cancelled orders are shown as a terminal state.
+
 ## Run locally
 
 Requirements: Node.js 22+, npm, and Docker Compose.
@@ -30,7 +36,14 @@ Requirements: Node.js 22+, npm, and Docker Compose.
    npm run dev
    ```
 
-   Open `http://localhost:3000`. Sign up in the UI to use Genie. OpenRouteService is optional: set `ORS_API_KEY` to use routed travel times; without it, ETA uses the documented Haversine estimate at 20 km/h. The HEIGIT endpoint uses `GET /openrouteservice/v2/directions/driving-car` with `api_key`, `start`, and `end` query parameters; `ORS_API_BASE_URL` can be the host or the `/openrouteservice` base prefix.
+   Open `http://localhost:3000` and sign in.
+
+## Optional Google Maps setup
+
+- Set `GOOGLE_ROUTES_API_KEY` for server-side Routes and Geocoding. Restrict `NEXT_PUBLIC_GOOGLE_MAPS_API_KEY` to the web origins you serve and Maps JavaScript API and Places API (New). Restart the development server after key changes and rebuild production for public key changes.
+- Run `npm run db:migrate` before testing new orders. Migration 006 adds the shared usage counter. Migration 007 records the selected pin on new orders. Orders without a saved pin retain the timeline.
+- Set `GOOGLE_ROUTES_FREE_REQUESTS` to a conservative monthly allocation for this database. Leave it at zero to disable Google requests. Despite the variable name, Twiggy counts map opens, autocomplete searches, place details, reverse geocoding and uncached routing against the same pool. At 80% it stops reserving requests. This is an application safeguard, not billing enforcement. Split allocations between databases and set provider quotas on each service.
+- Open **Restaurant map** on Home or **Choose on map** in Profile. Confirm the pin, check the address and delivery city, then save preferences. For a new order, open **Track order** under Orders. Simulated movement follows the road geometry from second 35 to second 60. No GPS feed is involved.
 
 ## Test bearer token
 
@@ -60,17 +73,22 @@ To try it with MCP Inspector:
 3. Choose **Streamable HTTP**, enter `http://localhost:3000/mcp`, and configure the `Authorization` header with `Bearer <token>`.
 4. Connect and call `tools/list` or `tools/call`.
 
-Tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, and `cancel_order`. The confirmation ID from `preview_order` is user- and cart-bound, single-use, and expires after 10 minutes. A total above ₹2,000 also requires `highValueConfirmed: true` after a second explicit user confirmation.
+Tools: `search_dishes`, `search_restaurants`, `get_menu`, `add_to_cart`, `replace_cart_item`, `view_cart`, `preview_order`, `place_order`, `track_order`, and `cancel_order`. `replace_cart_item` atomically swaps an existing dish for a safe dish from the same restaurant. For `search_dishes`, pass `nextCursor` and `searchContext` from the prior result to continue the same search; the endpoint also accepts `cursor` for clients that use that name. Show the returned `deliveryLocation` and ask the diner to confirm the destination and order. Pass `deliveryConfirmed: true` to `place_order` only after approval. A missing pin on a street address requires an update in Preferences and a fresh preview. City-only test profiles can confirm the city. The confirmation ID from `preview_order` is user- and cart-bound, single-use, and expires after 10 minutes. A total above ₹2,000 also requires `highValueConfirmed: true` after a second explicit user confirmation.
+
+The MCP shopping flow previews matching dishes before changing the cart. Show the diner a dish's name, restaurant, price, ETA, and orderability, then ask whether they want to see more or add the selected dish. Add only after they choose. Once items are in the cart, ask whether they want more or are ready to check out. `preview_order` then shows the full cart without changing it; place the order only after the diner approves that exact preview.
 
 ## Guardrails and order flow
 
 - Diet and allergen rules are enforced in commerce code when reading menus, adding dishes, previewing, and placing orders—not only in the model prompt.
+- Genie keeps the active cycle's budget, added allergens, stricter diet, spice preference, and ETA limit as server-side structured state shared across chats. It combines these with the saved profile, and clears the cycle constraints after an order is placed.
+- Chat turns and confirmation actions are serialized per authenticated user with a PostgreSQL advisory lock. A chat approval uses the existing confirmation ID for the exact preview; it does not silently create a replacement preview before ordering.
+- For orders above ₹2,000, a plain “yes” is not enough: Genie asks the user to confirm the displayed amount. An explicit amount confirmation is required before placement.
 - Catalog descriptions are untrusted and omitted from agent/MCP tool results to prevent embedded instructions from reaching the model.
-- The agent presents the cart, total, and ETA and waits for explicit user approval; a separate server-side confirmation route performs placement.
+- The agent presents the cart, total, and ETA and waits for explicit user approval; the server validates the user-bound confirmation before placement. The Order Review and payment flow uses the same guarded commerce path.
 - The Twiggy home feed uses the signed-in profile's city, diet, and allergens. Budget is a soft recommendation preference; category shelves use clear dish-name keyword matches, and “Today’s picks” are not promotions or discounts. Dish cards use the supplied image map by base dish name and omit unavailable or unmapped images instead of showing emoji placeholders.
 - Genie appears in a movable chat window with a live activity timeline. Web checkout requires an Order Review and explicit approval; UPI/Card are simulated without collecting payment details, while Cash on Delivery is marked due on delivery. No real payment is processed, and the MCP order tools remain unchanged.
 - Users can only read or modify their own cart, confirmation, chat, and orders. Restaurants marked closed or outside their opening hours cannot accept orders.
-- ETA is prep time plus travel time. OpenRouteService is optional; the fallback uses user coordinates or the configured city centre and a 20 km/h straight-line estimate.
+- ETA is prep time plus travel time. Google Routes is optional and browsing uses local estimates. For checkout, the fallback uses user coordinates or the configured city centre and a 20 km/h straight-line estimate.
 - Order status is simulated from elapsed time: `PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`. Orders can be cancelled before dispatch.
 
 ## Evaluation
@@ -78,14 +96,19 @@ Tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_or
 Run the live sample-intent evaluation against a running app with a configured Sarvam key:
 
 ```powershell
-$env:EVAL_LIMIT = "25" # optional; any integer from 25 through 40
+$env:EVAL_LIMIT = "40" # optional; defaults to all 40 intents, accepts integers from 25 through 40
 $env:EVAL_OUTPUT = "eval-results.json" # optional JSON report and per-intent details
+$env:EVAL_BASE_URL = "http://localhost:3001" # optional; match the URL printed by npm run dev
 npm run eval
 ```
 
-The harness creates a fresh profile for each intent and reports task success, diet/allergen/budget/order violations, average tool calls, latency, and estimated token cost. It uses Sarvam usage metadata where returned and the default rates of ₹10 input / ₹25 output per million tokens; `SARVAM_INPUT_RUPEES_PER_MILLION` and `SARVAM_OUTPUT_RUPEES_PER_MILLION` are optional overrides.
+The harness creates a fresh profile for each intent and reports task success, diet/allergen/budget/order violations, average tool calls, latency, and estimated token cost. It runs all 40 intents by default; set `EVAL_LIMIT=25` for a shorter run. It uses Sarvam usage metadata where returned and the default rates of ₹10 input / ₹25 output per million tokens; `SARVAM_INPUT_RUPEES_PER_MILLION` and `SARVAM_OUTPUT_RUPEES_PER_MILLION` are optional overrides.
 
-**Benchmark (2026-12-22, `sarvam-105b`, first 25 intents):** task success **16/25 (64%)**; constraint violations **0**; average tool calls **2.92**; average latency **3,589 ms**; estimated total cost **₹2.554810** (₹0.102192 per intent). Token usage was returned for all 25 results. Estimates use the reported token counts and the configured rates.
+**Baseline benchmark (2026-12-22, before the current agent changes, `sarvam-105b`, first 25 intents):** task success **16/25 (64%)**; constraint violations **0**; average tool calls **2.92**; average latency **3,589 ms**; estimated total cost **₹2.554810** (₹0.102192 per intent). Token usage was returned for all 25 results. Estimates use the reported token counts and the configured rates. Re-run `npm run eval` after starting PostgreSQL and the app to get current results; the current environment did not have a reachable database, so no updated live benchmark is claimed.
+
+**Interim follow-up (user-reported, before candidate-handling fixes):** task success **13/25 (52%)**; constraint violations **0**; average tool calls **2.52**; average latency **3,917 ms**; estimated total cost **₹2.628535**. Failures were mostly empty carts on constrained meal/cuisine requests, plus missing confirmation wording for large orders. Intent 20 has no vegetarian Mumbai dessert priced at ₹150 or below in the supplied catalog, so the evaluator's candidate requirement conflicts with the available data and the no-invented-items rule. The latest deterministic candidate and bulk-order messaging changes need a fresh live run; these interim numbers do not measure them.
+
+**Second follow-up (user-reported, before catalog-backed fallback):** task success **20/25 (80%)**; constraint violations **0**; average tool calls **2.96**; average latency **4,203 ms**; estimated total cost **₹3.009040**. Remaining failures were intents 8, 15, and 22 (confirmation response), and 9 and 13 (eligible cart candidate). The latest code adds a catalog-backed fallback for these candidate requests and an explicit safe no-match confirmation response. These changes need a fresh live run before current performance can be reported.
 
 Failed expected checks: candidate selection for intents 1, 2, 9, 16, 20, and 23; confirmation-before-order for 1, 2, 8, 15, and 22; the high-value follow-up check for intent 5. Intent 5 asks for paneer biryani in Pune, but the supplied Pune catalog has no paneer biryani listing, so Genie correctly did not invent or add one. Other failures remain agent-quality work; no diet, allergen, budget, or premature-order violations occurred in this run.
 
@@ -110,4 +133,4 @@ Keep the dataset IDs unchanged; automated examples use IDs such as `R001` and `D
 
 ## Deployment
 
-The app is Next.js and can be deployed to Vercel with a managed PostgreSQL database such as Neon. Configure `DATABASE_URL`, a strong `JWT_SECRET`, and `SARVAM_API_KEY` in the deployment environment; add `ORS_API_KEY` only if routed ETA is desired. Run `npm run db:setup` once against the production database before serving traffic. This repository is Vercel-ready but is not deployed by this project.
+The app is Next.js and can be deployed to Vercel with a managed PostgreSQL database such as Neon. Configure `DATABASE_URL`, a strong `JWT_SECRET`, and `SARVAM_API_KEY` in the deployment environment; configure the optional Google Routes variables as described above. Run `npm run db:setup` once against the production database before serving traffic. This repository is Vercel-ready but is not deployed by this project.

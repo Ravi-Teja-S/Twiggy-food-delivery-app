@@ -26,8 +26,8 @@ describe("Genie request parsing", () => {
   it("returns safe dish options within an explicit budget when the model gives no final reply", () => {
     const options = formatDishRecommendations(
       [
-        { id: "1", name: "Paneer Bowl", restaurantName: "Healthy House", price: 250, rating: 4.2, etaMinutes: 25 },
-        { id: "2", name: "Veg Thali", restaurantName: "Meal House", price: 320, rating: 4.8, etaMinutes: 20 },
+        { id: "1", name: "Paneer Bowl", restaurantName: "Healthy House", price: 250, rating: 4.2, spiceLevel: 1, etaMinutes: 25 },
+        { id: "2", name: "Veg Thali", restaurantName: "Meal House", price: 320, rating: 4.8, spiceLevel: 2, etaMinutes: 20 },
       ],
       500,
       300,
@@ -39,7 +39,7 @@ describe("Genie request parsing", () => {
 
   it("returns no recommendation when no safe menu result fits the requested budget", () => {
     expect(formatDishRecommendations(
-      [{ id: "1", name: "Veg Thali", restaurantName: "Meal House", price: 320, rating: 4.8, etaMinutes: 20 }],
+      [{ id: "1", name: "Veg Thali", restaurantName: "Meal House", price: 320, rating: 4.8, spiceLevel: 2, etaMinutes: 20 }],
       500,
       300,
     )).toBeUndefined();

@@ -63,6 +63,14 @@ export interface Cart {
   totalAmount: number;
 }
 
+export type OrderStatus =
+  | "PLACED"
+  | "ACCEPTED"
+  | "PREPARING"
+  | "OUT_FOR_DELIVERY"
+  | "DELIVERED"
+  | "CANCELLED";
+
 export const evalProfileSchema = profileSchema;
 
 export const signupSchema = profileSchema.safeExtend({

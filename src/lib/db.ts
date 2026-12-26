@@ -32,6 +32,21 @@ export function query<Row extends QueryResultRow = QueryResultRow>(
   return getPool().query<Row>(text, values);
 }
 
+export async function withUserLock<T>(userId: string, action: () => Promise<T>): Promise<T> {
+  const client = await getPool().connect();
+  const lockKey = `twiggy-user:${userId}`;
+  try {
+    await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [lockKey]);
+    return await action();
+  } finally {
+    try {
+      await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [lockKey]);
+    } finally {
+      client.release();
+    }
+  }
+}
+
 export async function inTransaction<T>(
   action: (client: PoolClient) => Promise<T>,
 ): Promise<T> {

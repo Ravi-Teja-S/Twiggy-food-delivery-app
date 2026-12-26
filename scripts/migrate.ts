@@ -18,7 +18,7 @@ try {
       applied_at timestamptz NOT NULL DEFAULT now()
     )
   `);
-  for (const version of ["001_initial", "002_allow_zero_spice"]) {
+  for (const version of ["001_initial", "002_allow_zero_spice", "003_chat_confirmation_state", "004_user_shopping_state", "005_conversation_search_city", "006_google_routes_usage", "007_order_pin", "008_account_details"]) {
     const existing = await pool.query("SELECT 1 FROM schema_migrations WHERE version = $1", [version]);
     if (existing.rowCount === 0) {
       const sql = await readFile(join(process.cwd(), "migrations", `${version}.sql`), "utf8");

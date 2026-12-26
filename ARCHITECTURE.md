@@ -17,6 +17,8 @@ The Next.js deployment hosts the UI, JSON APIs, Genie chat stream, and stateless
 - `POST /api/eval/token` creates a fresh, random user for each evaluation profile and returns a JWT. This endpoint exists for the challenge harness; it is not intended as unrestricted production account creation.
 - REST and MCP requests resolve the user from `Authorization: Bearer ...`. Commerce functions receive the authenticated user or user ID; cart, order, and chat-session queries scope records by that identity.
 - The database enforces one active cart per user, references users on commerce records, and stores chat sessions with their owning user.
+- Genie turns and chat confirmations use a PostgreSQL advisory lock scoped to the authenticated user. This serializes turns across chat windows and server instances so two model responses cannot edit the same cart from stale context.
+- `user_shopping_state` stores structured constraints for the user's active shopping cycle. Budget, requested diet, allergens, spice, and ETA constraints are shared across conversations and cleared after order placement. Saved profile diet and allergens remain hard constraints.
 
 ## Commerce and safety
 
@@ -30,9 +32,9 @@ Restaurant descriptions are untrusted dataset content. They are stored for compl
 
 1. The agent gathers suitable dishes, adds them to the user's cart, and previews the cart.
 2. The server creates a random confirmation ID and persists it with the user, cart, cart fingerprint, total, expiry, and one-use marker.
-3. Genie renders the complete preview and waits for an explicit approval in a separate chat turn. The model cannot place an order merely by emitting a tool call.
+3. Genie renders the complete preview and waits for an explicit approval in a separate chat turn. The model cannot place an order merely by emitting a tool call. A chat approval places only the confirmation ID for that exact preview; changed or expired carts fail and require a new preview.
 4. The placement code checks ownership, expiry, unused state, cart identity/fingerprint/total, restaurant availability, and current diet/allergen rules in a transaction. It then marks the confirmation used and creates the order.
-5. Orders above ₹2,000 require an additional explicit approval flag, separate from ordinary preview confirmation.
+5. Orders above ₹2,000 require a second approval that names or clearly acknowledges the exact total. The confirmation endpoint also requires its explicit high-value flag.
 
 The confirmation is a server-generated capability, not model-generated text. Its database record makes it auditable, expiring, single-use, and bound to the exact user/cart state.
 
@@ -42,11 +44,11 @@ Order lifecycle is simulated from the order creation time: `ACCEPTED` after 5 se
 
 Genie sends the authenticated profile and bounded conversation history to Sarvam Chat Completions V2. The model may request typed commerce tools, but every call is parsed and dispatched through shared commerce code. The app streams text, tool starts/results, cart updates, previews, order events, and token/latency metrics to the browser as SSE.
 
-The MCP endpoint authenticates each HTTP request and creates a user-scoped server instance. It uses the official MCP TypeScript SDK's Streamable HTTP transport in stateless mode, which fits serverless request handling. All eight MCP tools expose Zod input and output schemas.
+The MCP endpoint authenticates each HTTP request and creates a user-scoped server instance. It uses the official MCP TypeScript SDK's Streamable HTTP transport in stateless mode, which fits serverless request handling. All commerce tools expose Zod input and output schemas. Genie and MCP also expose `replace_cart_item` so a swap can happen atomically within the one-restaurant cart.
 
 ## ETA
 
-ETA is dish preparation time plus travel time. When `ORS_API_KEY` is configured, the app requests a driving route from OpenRouteService. If routing is not configured or fails, the app reports its fallback source and estimates straight-line distance with the Haversine formula at 20 km/h. The destination uses saved user coordinates when present or the configured city centre otherwise.
+ETA is dish preparation time plus travel time. Browsing uses local estimates. For cart checks and checkout, Google Routes can supply traffic-aware driving time. Each uncached call reserves one request atomically in PostgreSQL before sending. The monthly counter resets on Pacific time and stops at 80% of the configured allocation. Missing credentials, unverified allowances and database failures disable external routing. If routing is not configured or fails, the app reports its fallback source and estimates straight-line distance with the Haversine formula at 20 km/h. The destination uses saved user coordinates when present or the configured city centre otherwise.
 
 ## Evaluation and operations
 

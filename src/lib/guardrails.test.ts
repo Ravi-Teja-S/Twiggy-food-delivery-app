@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hasAllergenConflict, isDishAllowed } from "@/lib/guardrails";
+import { assertDeliveryConfirmed, cartFingerprint, hasAllergenConflict, isDishAllowed } from "@/lib/guardrails";
 import type { AuthenticatedUser, Dish } from "@/lib/types";
 
 const dish: Dish = {
@@ -51,4 +51,26 @@ describe("diet and allergen guardrails", () => {
     expect(hasAllergenConflict(["shellfish"], ["shellfish"])).toBe(true);
     expect(hasAllergenConflict(["shellfish"], ["shell"])).toBe(false);
   });
+});
+
+it("requires a new preview when the address or delivery pin changes", () => {
+  const cart = [{ dishId: "D1", quantity: 1, unitPrice: 250 }];
+  const home = { city: "Pune", address: "Flat 3", latitude: 18.5, longitude: 73.8 };
+  const approved = cartFingerprint(cart, home);
+  expect(cartFingerprint(cart, { ...home })).toBe(approved);
+  expect(cartFingerprint(cart, { ...home, address: "Flat 4" })).not.toBe(approved);
+  expect(cartFingerprint(cart, { ...home, latitude: 18.51 })).not.toBe(approved);
+});
+
+it("requires explicit delivery approval and rejects unpinned street addresses", () => {
+  const profile: AuthenticatedUser = {
+    id: "u", email: "test@example.com", city: "Pune", diet: "veg", allergens: [], budget: 500,
+  };
+  const home = { ...profile, address: "Flat 4" };
+  const pinned = { ...home, latitude: 18.5, longitude: 73.8 };
+  expect(() => assertDeliveryConfirmed(home, true)).toThrow(/delivery pin/);
+  expect(() => assertDeliveryConfirmed(pinned, false)).toThrow(/confirm/);
+  expect(() => assertDeliveryConfirmed(pinned, true)).not.toThrow();
+  expect(() => assertDeliveryConfirmed(profile, false)).toThrow(/confirm/);
+  expect(() => assertDeliveryConfirmed(profile, true)).not.toThrow();
 });

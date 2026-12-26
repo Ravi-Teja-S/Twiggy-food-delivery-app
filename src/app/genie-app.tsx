@@ -1,24 +1,29 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { CSSProperties, FormEvent } from "react";
+import { AccountIcon, AccountPanel, accountTabs, type AccountTab, type AccountUser as UserProfile } from "./account-panel";
+import { TwiggyMap } from "./twiggy-map";
 import Image from "next/image";
+import type { StaticImageData } from "next/image";
 import {
   discoveryCategories,
   getDishCategories,
   rankDishRecommendations,
 } from "@/lib/discovery";
 import { getDishImage } from "@/lib/dish-images";
-
-type UserProfile = {
-  id: string;
-  email: string;
-  diet: string;
-  allergens: string[];
-  city: string;
-  address?: string;
-  budget: number;
-};
+import {
+  CityDivider,
+  CityEmptyState,
+  CityIdentityRibbon,
+  CityNotice,
+  CityOrderTracker,
+  CitySectionFrame,
+} from "@/design-system/cities/components";
+import { AnimatedCityArtwork } from "@/design-system/cities/animated-artwork";
+import { getCityPack } from "@/design-system/cities/packs";
+import { splitOrdersForDisplay } from "@/design-system/cities/order-progress";
+import type { OrderStatus } from "@/lib/types";
 
 type CartItem = {
   id: string;
@@ -39,6 +44,7 @@ type Cart = {
 };
 
 type Preview = {
+  deliveryLocation: { address: string; city: string; hasPin: boolean };
   confirmationId: string;
   expiresAt: string;
   restaurantName: string;
@@ -51,13 +57,15 @@ type Preview = {
 
 type Order = {
   id: string;
-  status: string;
+  status: OrderStatus;
   totalAmount: number;
   etaMinutes: number;
   createdAt: string;
 };
 
 type RestaurantResult = {
+  latitude: number;
+  longitude: number;
   id: string;
   name: string;
   city: string;
@@ -68,7 +76,12 @@ type RestaurantResult = {
   fastestPrepMinutes: number;
   travelMinutes: number;
   etaMinutes: number;
-  etaSource: "openrouteservice" | "haversine";
+  etaSource: "google_routes" | "haversine";
+};
+
+type RestaurantDetails = Pick<RestaurantResult, "id" | "name" | "city" | "cuisine" | "rating" | "isOpen"> & {
+  description: string;
+  openHours: string;
 };
 
 type MenuDish = {
@@ -82,6 +95,7 @@ type MenuDish = {
   price: number;
   prepMinutes: number;
   rating: number;
+  orderability?: { allowed: boolean; reasons: Array<{ code: string; message: string }> };
 };
 
 type MenuResponse = {
@@ -102,7 +116,16 @@ type FeedDish = MenuDish & {
   etaMinutes: number;
 };
 
-type ChatMessage = { role: "user" | "assistant"; content: string };
+type ChatDishSuggestion = { id: string; restaurantId?: string; name: string; restaurantName: string; price: number; rating: number; spiceLevel: number; etaMinutes: number };
+type ChatMessage = {
+  role: "user" | "assistant";
+  content: string;
+  suggestions?: ChatDishSuggestion[];
+  quantityPrompt?: ChatDishSuggestion;
+  quantitySelected?: number;
+  cartSwitchPrompt?: { dish: ChatDishSuggestion; quantity: number; currentRestaurantId: string } | null;
+};
+type ChatSessionSummary = { id: string; title: string; updatedAt: string };
 type TraceItem = { name: string; arguments?: unknown; result?: unknown; isError?: boolean };
 type ActivityItem = {
   id: number;
@@ -111,27 +134,33 @@ type ActivityItem = {
   detail?: string;
   toolName?: string;
 };
-type AppView = "home" | "profile" | "orders" | "review" | "payment";
+type AppNotification = {
+  id: string;
+  kind: "cart" | "order";
+  title: string;
+  message: string;
+  createdAt: string;
+  read: boolean;
+  orderId?: string;
+};
+type AppView = "home" | "restaurant" | "profile" | "orders" | "review" | "payment";
 type PaymentMethod = "upi" | "card" | "cod";
 type PaymentSummary = {
   orderId: string;
   method: PaymentMethod;
   status: "DEMO_PAID" | "DUE_ON_DELIVERY";
 };
-type ProfileForm = {
-  diet: string;
-  allergens: string;
-  city: string;
-  address: string;
-  budget: string;
-};
-
 const cities = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"];
 
 function approvalMessage(text: string): boolean {
   return /^(?:yes|y|yeah|yep|confirm|confirm order|place it|go ahead|proceed|do it|haan|ha)[.!]*$/i.test(
     text.trim(),
   );
+}
+
+function previewDeclineMessage(text: string): boolean {
+  const normalized = text.trim().toLowerCase().replace(/[.!?]+$/g, "").replace(/\s+/g, " ");
+  return /^(?:no|no thanks|no, thanks|cancel(?: it| this| the order)?|remove (?:it|this)|i don't want (?:it|this)|i do not want (?:it|this)|never mind|nevermind)$/i.test(normalized);
 }
 
 function activityTitle(name: string): string {
@@ -146,6 +175,20 @@ function activityTitle(name: string): string {
     cancel_order: "Cancelling the order",
   };
   return titles[name] ?? name.replaceAll("_", " ");
+}
+
+function visibleChatContent(message: ChatMessage): string {
+  if (!message.suggestions?.length) return message.content;
+  return message.content.split("\n").filter((line) => {
+    const isDishOptionLine = /^\s*(?:[•*-]|\d+[.)])\s*/.test(line);
+    return !isDishOptionLine || !message.suggestions?.some((dish) => line.includes(dish.name));
+  }).join("\n").trim();
+}
+
+type CityBackdropStyle = CSSProperties & { "--city-wallpaper"?: string };
+
+function cityBackdropStyle(background: StaticImageData | undefined): CityBackdropStyle {
+  return background ? { "--city-wallpaper": `url("${background.src}")` } : {};
 }
 
 async function responseJson<T>(response: Response): Promise<T> {
@@ -169,6 +212,35 @@ function BrandLockup() {
   );
 }
 
+function ProfileAvatar({ email, pack }: { email: string; pack: ReturnType<typeof getCityPack> }) {
+  const cultureArt = pack?.artwork.culture;
+  const initial = email.trim().slice(0, 1).toUpperCase() || "U";
+  return (
+    <span className={`avatar profile-avatar${cultureArt ? " has-culture" : ""}`}>
+      {cultureArt && (
+        <AnimatedCityArtwork
+          fallback={cultureArt}
+          frames={pack?.artworkFrames?.culture}
+          alt=""
+          fill
+          sizes="44px"
+          className="profile-avatar-art"
+        />
+      )}
+      <span className="profile-avatar-initial">{initial}</span>
+    </span>
+  );
+}
+
+function dishAddBlockReason(dish: Pick<MenuDish, "price" | "orderability">, budget: number, restaurantOpen = true): string {
+  const reasons = dish.orderability?.allowed === false
+    ? dish.orderability.reasons.map((reason) => reason.message)
+    : [];
+  if (dish.price > budget) reasons.push(`Price ₹${dish.price} exceeds your budget of ₹${budget}.`);
+  if (!restaurantOpen) reasons.push("This restaurant is closed and cannot take orders.");
+  return reasons.join(" ");
+}
+
 function DishTile({
   dish,
   budget,
@@ -182,6 +254,7 @@ function DishTile({
 }) {
   const image = getDishImage(dish.name);
   const [imageFailed, setImageFailed] = useState(false);
+  const addBlockReason = dishAddBlockReason(dish, budget);
   return (
     <article className="food-tile">
       {image && !imageFailed && (
@@ -208,9 +281,12 @@ function DishTile({
           <strong>₹{dish.price}</strong>
           {dish.price > budget && <span className="budget-hint">Above your budget</span>}
         </div>
-        <button className="add-dish-button" onClick={onAdd} disabled={busy}>
-          {busy ? "Adding…" : "Add to cart"}
-        </button>
+        <span className="add-button-tooltip" aria-label={addBlockReason ? `Cannot add ${dish.name}: ${addBlockReason}` : undefined} tabIndex={addBlockReason ? 0 : undefined}>
+          <button className="add-dish-button" onClick={onAdd} disabled={busy || Boolean(addBlockReason)}>
+            {busy ? "Adding…" : "Add to cart"}
+          </button>
+          {addBlockReason && <span className="add-button-hint" role="tooltip">{addBlockReason}</span>}
+        </span>
       </div>
     </article>
   );
@@ -241,7 +317,15 @@ function RestaurantTile({
   );
 }
 
+const darkQuery = "(prefers-color-scheme: dark)";
+function watchAppearance(refresh: () => void) {
+  const media = window.matchMedia(darkQuery);
+  media.addEventListener("change", refresh);
+  return () => media.removeEventListener("change", refresh);
+}
+
 export default function GenieApp() {
+  const deviceDark = useSyncExternalStore(watchAppearance, () => window.matchMedia(darkQuery).matches, () => false);
   const [token, setToken] = useState(
     () => (typeof window === "undefined" ? "" : window.localStorage.getItem("twiggy-token") ?? ""),
   );
@@ -251,7 +335,7 @@ export default function GenieApp() {
   const [authBusy, setAuthBusy] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [diet, setDiet] = useState("veg");
+  const [diet, setDiet] = useState("");
   const [city, setCity] = useState("Bengaluru");
   const [address, setAddress] = useState("");
   const [allergens, setAllergens] = useState("");
@@ -260,44 +344,161 @@ export default function GenieApp() {
     () => (typeof window === "undefined" ? "" : window.localStorage.getItem("twiggy-session") ?? ""),
   );
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [chatSessions, setChatSessions] = useState<ChatSessionSummary[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const [activityExpanded, setActivityExpanded] = useState(false);
+  const [noticeVisible, setNoticeVisible] = useState(false);
+  const [noticeExpanded, setNoticeExpanded] = useState(false);
   const [trace, setTrace] = useState<TraceItem[]>([]);
   const [activity, setActivity] = useState<ActivityItem[]>([]);
   const [cart, setCart] = useState<Cart | null>(null);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [previewSource, setPreviewSource] = useState<"chat" | "cart">("cart");
+  const [trackingId, setTrackingId] = useState<string | null>(null);
+  const [confirmedLocation, setConfirmedLocation] = useState<string | null>(null);
+  const [editingDelivery, setEditingDelivery] = useState(false);
   const [orders, setOrders] = useState<Order[]>([]);
   const [draft, setDraft] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
   const [highValueConfirmed, setHighValueConfirmed] = useState(false);
   const [chatError, setChatError] = useState("");
   const [view, setView] = useState<AppView>("home");
+  const [accountTab, setAccountTab] = useState<AccountTab>("profile");
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [pendingTheme, setPendingTheme] = useState<string | null>(null);
+  const [themeError, setThemeError] = useState("");
+  const accountRef = useRef<HTMLDivElement>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [toastNotification, setToastNotification] = useState<AppNotification | null>(null);
+  const [suggestionQuantities, setSuggestionQuantities] = useState<Record<string, number>>({});
   const [restaurants, setRestaurants] = useState<RestaurantResult[]>([]);
   const [feedDishes, setFeedDishes] = useState<FeedDish[]>([]);
   const [discoveryBusy, setDiscoveryBusy] = useState(false);
+  const [showAllRestaurants, setShowAllRestaurants] = useState(false);
   const [discoveryError, setDiscoveryError] = useState("");
   const [searchText, setSearchText] = useState("");
   const [activeSearch, setActiveSearch] = useState("");
-  const [selectedMenu, setSelectedMenu] = useState<MenuResponse | null>(null);
-  const [menuBusy, setMenuBusy] = useState(false);
+  const [restaurantDetails, setRestaurantDetails] = useState<RestaurantDetails | null>(null);
+  const [restaurantDishes, setRestaurantDishes] = useState<MenuDish[]>([]);
+  const [restaurantPageLoading, setRestaurantPageLoading] = useState(false);
+  const [restaurantPageError, setRestaurantPageError] = useState("");
   const [shoppingBusy, setShoppingBusy] = useState("");
   const [shoppingError, setShoppingError] = useState("");
   const [cartOpen, setCartOpen] = useState(false);
+  const [cartItemBusy, setCartItemBusy] = useState("");
   const [chatOpen, setChatOpen] = useState(false);
   const [chatMinimized, setChatMinimized] = useState(false);
   const [chatMaximized, setChatMaximized] = useState(false);
   const [widgetPosition, setWidgetPosition] = useState<{ x: number; y: number } | null>(null);
-  const [profileForm, setProfileForm] = useState<ProfileForm | null>(null);
-  const [profileSaving, setProfileSaving] = useState(false);
-  const [profileError, setProfileError] = useState("");
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("upi");
   const [paymentSummary, setPaymentSummary] = useState<PaymentSummary | null>(null);
   const [paymentError, setPaymentError] = useState("");
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const mobileMenuRef = useRef<HTMLDivElement>(null);
   const widgetRef = useRef<HTMLDivElement>(null);
   const dragOffsetRef = useRef<{ x: number; y: number } | null>(null);
   const activitySequenceRef = useRef(0);
   const discoveryRequestRef = useRef(0);
+  const orderStatusesRef = useRef(new Map<string, OrderStatus>());
+  const ordersInitializedRef = useRef(false);
+
+  const publishNotification = useCallback((input: Omit<AppNotification, "id" | "createdAt" | "read">) => {
+    const notification: AppNotification = {
+      ...input,
+      id: crypto.randomUUID(),
+      createdAt: new Date().toISOString(),
+      read: false,
+    };
+    setNotifications((current) => [notification, ...current].slice(0, 30));
+    setToastNotification(notification);
+  }, []);
+
+  const syncOrderNotifications = useCallback((nextOrders: Order[]) => {
+    if (ordersInitializedRef.current) {
+      for (const order of nextOrders) {
+        const previousStatus = orderStatusesRef.current.get(order.id);
+        if (previousStatus && previousStatus !== order.status) {
+          publishNotification({
+            kind: "order",
+            title: "Order update",
+            message: `Order #${order.id.slice(0, 8)} is now ${order.status.replaceAll("_", " ").toLowerCase()}.`,
+            orderId: order.id,
+          });
+        }
+      }
+    }
+    orderStatusesRef.current = new Map(nextOrders.map((order) => [order.id, order.status]));
+    ordersInitializedRef.current = true;
+  }, [publishNotification]);
+
+  useEffect(() => {
+    if (!toastNotification) return;
+    const timer = window.setTimeout(() => setToastNotification(null), 3_600);
+    return () => window.clearTimeout(timer);
+  }, [toastNotification]);
+
+  useEffect(() => {
+    if (!notificationsOpen) return;
+    const notificationWrap = document.querySelector(".notification-wrap");
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && notificationWrap && !notificationWrap.contains(event.target)) {
+        setNotificationsOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setNotificationsOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [notificationsOpen]);
+
+  useEffect(() => {
+    if (!accountOpen) return;
+    const outside = (event: Event) => {
+      if (event.target instanceof Node && !accountRef.current?.contains(event.target)) setAccountOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setAccountOpen(false);
+        accountRef.current?.querySelector("button")?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("focusin", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [accountOpen]);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Node && !mobileMenuRef.current?.contains(event.target)) {
+        setMobileMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMobileMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [mobileMenuOpen]);
 
   const api = useCallback(
     async <T,>(url: string, init: RequestInit = {}): Promise<T> => {
@@ -319,8 +520,9 @@ export default function GenieApp() {
 
   const refreshOrders = useCallback(async () => {
     const result = await api<{ orders: Order[] }>("/api/orders");
+    syncOrderNotifications(result.orders);
     setOrders(result.orders);
-  }, [api]);
+  }, [api, syncOrderNotifications]);
 
   const loadDiscovery = useCallback(
     async (activeProfile: UserProfile, queryText = "") => {
@@ -386,24 +588,17 @@ export default function GenieApp() {
         const result = await api<{ user: UserProfile }>("/api/profile");
         if (!active) return;
         setProfile(result.user);
-        setProfileForm({
-          diet: result.user.diet,
-          allergens: result.user.allergens.join(", "),
-          city: result.user.city,
-          address: result.user.address ?? "",
-          budget: String(result.user.budget),
-        });
         await Promise.all([refreshCart(), refreshOrders(), loadDiscovery(result.user)]);
-        if (sessionId) {
-          const history = await api<{ messages: ChatMessage[] }>(
-            `/api/chat?sessionId=${encodeURIComponent(sessionId)}`,
-          );
-          if (active) setMessages(history.messages);
-        }
       } catch (error) {
         if (active) {
           window.localStorage.removeItem("twiggy-token");
+          window.localStorage.removeItem("twiggy-session");
           setToken("");
+          setSessionId("");
+          setMessages([]);
+          setTrace([]);
+          setActivity([]);
+          setPreview(null);
           setProfile(null);
           setAuthError(error instanceof Error ? error.message : "Could not load your profile.");
         }
@@ -412,11 +607,48 @@ export default function GenieApp() {
     return () => {
       active = false;
     };
-  }, [api, loadDiscovery, refreshCart, refreshOrders, sessionId, token]);
+  }, [api, loadDiscovery, refreshCart, refreshOrders, token]);
+
+  useEffect(() => {
+    if (!token || !sessionId) return;
+    let active = true;
+    void api<{ messages: ChatMessage[] }>(`/api/chat?sessionId=${encodeURIComponent(sessionId)}`)
+      .then((history) => { if (active) setMessages(history.messages); })
+      .catch((error: unknown) => {
+        if (active) setChatError(error instanceof Error ? error.message : "Could not load this conversation.");
+      });
+    return () => { active = false; };
+  }, [api, sessionId, token]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, trace]);
+
+  useEffect(() => {
+    if (!historyOpen || !token) return;
+    let active = true;
+    setHistoryBusy(true);
+    setHistoryError("");
+    void api<{ sessions: ChatSessionSummary[] }>("/api/chat")
+      .then((result) => { if (active) setChatSessions(result.sessions); })
+      .catch((error: unknown) => {
+        if (active) setHistoryError(error instanceof Error ? error.message : "Could not load conversations.");
+      })
+      .finally(() => { if (active) setHistoryBusy(false); });
+    return () => { active = false; };
+  }, [api, historyOpen, token]);
+
+  useEffect(() => {
+    if (!profile?.city) return;
+    setNoticeVisible(true);
+    setNoticeExpanded(false);
+    const expandTimer = window.setTimeout(() => setNoticeExpanded(true), 750);
+    const dismissTimer = window.setTimeout(() => setNoticeVisible(false), 4_500);
+    return () => {
+      window.clearTimeout(expandTimer);
+      window.clearTimeout(dismissTimer);
+    };
+  }, [profile?.city]);
 
   useEffect(() => {
     const resetPositionForMobile = () => {
@@ -468,6 +700,19 @@ export default function GenieApp() {
           body: JSON.stringify(body),
         }),
       );
+      window.localStorage.removeItem("twiggy-session");
+      setSessionId("");
+      setMessages([]);
+      setTrace([]);
+      setActivity([]);
+      setPreview(null);
+      setNotifications([]);
+      setToastNotification(null);
+      setNotificationsOpen(false);
+      orderStatusesRef.current.clear();
+      ordersInitializedRef.current = false;
+      setChatError("");
+      setHistoryOpen(false);
       window.localStorage.setItem("twiggy-token", result.token);
       setToken(result.token);
     } catch (error) {
@@ -490,18 +735,51 @@ export default function GenieApp() {
     setPreview(null);
     setCart(null);
     setOrders([]);
+    setAccountOpen(false);
+    setTrackingId(null);
+    setConfirmedLocation(null);
+    setEditingDelivery(false);
+    setNotifications([]);
+    setToastNotification(null);
+    setNotificationsOpen(false);
+    orderStatusesRef.current.clear();
+    ordersInitializedRef.current = false;
     setPaymentSummary(null);
-    setProfileForm(null);
-    setSelectedMenu(null);
+    setRestaurantDetails(null);
+    setRestaurantDishes([]);
     setCartOpen(false);
     setShoppingError("");
-    setProfileError("");
     setView("home");
+    setMobileMenuOpen(false);
     setRestaurants([]);
     setFeedDishes([]);
     setChatOpen(false);
     setChatMinimized(false);
     setChatMaximized(false);
+  }
+
+  function openConversation(id: string) {
+    setHistoryError("");
+    setMessages([]);
+    setTrace([]);
+    setActivity([]);
+    setPreview(null);
+    setSessionId(id);
+    window.localStorage.setItem("twiggy-session", id);
+    setHistoryOpen(false);
+  }
+
+  function startNewConversation() {
+    setSessionId("");
+    window.localStorage.removeItem("twiggy-session");
+    setMessages([]);
+    setTrace([]);
+    setActivity([]);
+    setPreview(null);
+    setDraft("");
+    setChatError("");
+    setHistoryError("");
+    setHistoryOpen(false);
   }
 
   function addActivity(
@@ -540,28 +818,24 @@ export default function GenieApp() {
   }
 
   async function openRestaurant(restaurant: RestaurantResult) {
-    setMenuBusy(true);
+    setRestaurantPageLoading(true);
     setShoppingError("");
-    setSelectedMenu({
-      restaurant: {
-        id: restaurant.id,
-        name: restaurant.name,
-        city: restaurant.city,
-        cuisine: restaurant.cuisine,
-        rating: restaurant.rating,
-        isOpen: restaurant.isOpen,
-      },
-      dishes: [],
-    });
+    setRestaurantPageError("");
+    setRestaurantDetails(null);
+    setRestaurantDishes([]);
+    setView("restaurant");
+    window.scrollTo({ top: 0, behavior: "smooth" });
     try {
-      const menu = await api<MenuResponse>(
-        `/api/restaurants/${encodeURIComponent(restaurant.id)}/menu`,
-      );
-      setSelectedMenu(menu);
+      const [details, menu] = await Promise.all([
+        api<RestaurantDetails>(`/api/restaurants/${encodeURIComponent(restaurant.id)}`),
+        api<MenuResponse>(`/api/restaurants/${encodeURIComponent(restaurant.id)}/menu`),
+      ]);
+      setRestaurantDetails(details);
+      setRestaurantDishes(menu.dishes);
     } catch (error) {
-      setShoppingError(error instanceof Error ? error.message : "Could not load this restaurant's menu.");
+      setRestaurantPageError(error instanceof Error ? error.message : "Could not load this restaurant.");
     } finally {
-      setMenuBusy(false);
+      setRestaurantPageLoading(false);
     }
   }
 
@@ -576,49 +850,152 @@ export default function GenieApp() {
       });
       setCart(result.cart);
       setPreview(null);
+      publishNotification({ kind: "cart", title: "Added to cart", message: `${dishName} was added to your cart.` });
       addActivity(`${dishName} added to your live cart`, "done");
       updateActivity(activityId, "done");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Could not add this dish to your cart.";
       setShoppingError(message);
+      publishNotification({ kind: "cart", title: "Cart update blocked", message });
       updateActivity(activityId, "error", message);
     } finally {
       setShoppingBusy("");
     }
   }
 
-  async function saveProfile(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!profileForm) return;
-    setProfileSaving(true);
-    setProfileError("");
+  function askSuggestionQuantity(dish: ChatDishSuggestion) {
+    setSuggestionQuantities((current) => ({ ...current, [dish.id]: current[dish.id] ?? 0 }));
+    setMessages((current) => [...current, {
+      role: "assistant",
+      content: `How many ${dish.name} would you like?`,
+      quantityPrompt: dish,
+    }]);
+  }
+
+  async function addSuggestedDish(dish: ChatDishSuggestion, quantity: number, switchFromRestaurantId?: string) {
+    if (shoppingBusy || !profile || !Number.isInteger(quantity) || quantity < 1 || quantity > 50) return;
+    if (
+      !switchFromRestaurantId && cart?.restaurantId && dish.restaurantId &&
+      cart.restaurantId !== dish.restaurantId
+    ) {
+      const currentRestaurantId = cart.restaurantId;
+      setMessages((current) => [...current, {
+        role: "assistant",
+        content: `Your current cart is from ${cart.restaurantName}. This dish is from ${dish.restaurantName}. Would you like to switch restaurants?`,
+        cartSwitchPrompt: { dish, quantity, currentRestaurantId },
+      }]);
+      return;
+    }
+    const budgetLimit = profile.budget;
+    setShoppingBusy(dish.id);
+    setShoppingError("");
+    setPreview(null);
+    setMessages((current) => current.map((message) => message.quantityPrompt?.id === dish.id
+      ? { ...message, quantitySelected: quantity }
+      : message));
+    setMessages((current) => [...current, { role: "user", content: `${quantity} × ${dish.name}` }]);
+    const activityId = addActivity(`Adding ${quantity} × ${dish.name} to your cart`, "working");
+    let cartWasUpdated = false;
     try {
-      const result = await api<{ user: UserProfile }>("/api/profile", {
-        method: "PATCH",
+      const result = await api<{ cart: Cart }>("/api/cart", {
+        method: "POST",
         body: JSON.stringify({
-          diet: profileForm.diet,
-          allergens: profileForm.allergens.split(",").map((item) => item.trim()).filter(Boolean),
-          city: profileForm.city,
-          address: profileForm.address,
-          budget: Number(profileForm.budget),
+          dishId: dish.id,
+          quantity,
+          budgetLimit,
+          replaceExistingRestaurant: Boolean(switchFromRestaurantId),
+          ...(switchFromRestaurantId ? { expectedExistingRestaurantId: switchFromRestaurantId } : {}),
         }),
       });
-      setProfile(result.user);
-      setSearchText("");
-      setActiveSearch("");
-      setProfileForm({
-        diet: result.user.diet,
-        allergens: result.user.allergens.join(", "),
-        city: result.user.city,
-        address: result.user.address ?? "",
-        budget: String(result.user.budget),
+      setCart(result.cart);
+      cartWasUpdated = true;
+      publishNotification({ kind: "cart", title: "Added to cart", message: `${quantity} × ${dish.name} was added to your cart.` });
+      const orderPreview = await api<Preview>("/api/orders/preview", {
+        method: "POST",
+        body: JSON.stringify({ budgetLimit }),
       });
-      await loadDiscovery(result.user);
-      setView("home");
+      setPreview(orderPreview);
+      setPreviewSource("cart");
+      setHighValueConfirmed(false);
+      setMessages((current) => [...current, {
+        role: "assistant",
+        content: `${switchFromRestaurantId ? `Switched to ${dish.restaurantName} and added` : "Added"} ${quantity} × ${dish.name}. Your Order Preview is ready below. Review it before continuing to payment.`,
+      }]);
+      addActivity(`${dish.name} added to your live cart`, "done");
+      updateActivity(activityId, "done");
     } catch (error) {
-      setProfileError(error instanceof Error ? error.message : "Could not save your profile.");
+      const message = error instanceof Error ? error.message : "Could not add this dish to your cart.";
+      setShoppingError(message);
+      if (!cartWasUpdated) publishNotification({ kind: "cart", title: "Cart update blocked", message });
+      setMessages((current) => [...current, { role: "assistant", content: cartWasUpdated
+        ? `${quantity} × ${dish.name} is in your cart, but I couldn't prepare the preview: ${message}`
+        : `I couldn't add ${dish.name}: ${message}` }]);
+      updateActivity(activityId, "error", message);
     } finally {
-      setProfileSaving(false);
+      setShoppingBusy("");
+    }
+  }
+
+  function adjustSuggestionQuantity(dishId: string, change: number) {
+    setSuggestionQuantities((current) => ({
+      ...current,
+      [dishId]: Math.max(0, Math.min(50, (current[dishId] ?? 0) + change)),
+    }));
+  }
+
+  async function setCartItemQuantity(item: CartItem, quantity: number) {
+    setCartItemBusy(item.id);
+    setShoppingError("");
+    try {
+      const response = quantity === 0
+        ? await api<{ cart: Cart }>(`/api/cart/${encodeURIComponent(item.id)}`, { method: "DELETE" })
+        : await api<{ cart: Cart }>(`/api/cart/${encodeURIComponent(item.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ quantity }),
+          });
+      setCart(response.cart);
+      setPreview(null);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not update this cart item.";
+      setShoppingError(message);
+      publishNotification({ kind: "cart", title: "Cart update blocked", message });
+    } finally {
+      setCartItemBusy("");
+    }
+  }
+
+  function showAccount(tab: AccountTab, checkout = false) {
+    setAccountOpen(false);
+    setMobileMenuOpen(false);
+    setAccountTab(tab);
+    setEditingDelivery(checkout);
+    setView("profile");
+    window.scrollTo(0, 0);
+  }
+
+  async function saveAccount(changes: object, destination = false) {
+    const { user } = await api<{ user: UserProfile }>("/api/profile", {
+      method: "PATCH", body: JSON.stringify(changes),
+    });
+    setProfile(user);
+    if (!destination && accountTab !== "preferences") return;
+    setPreview(null);
+    setConfirmedLocation(null);
+    setHighValueConfirmed(false);
+    setSearchText("");
+    setActiveSearch("");
+    void loadDiscovery(user);
+    if (editingDelivery && destination) {
+      setEditingDelivery(false);
+      setPaymentError("");
+      setView("review");
+      try {
+        const updated = await api<Preview>("/api/orders/preview", { method: "POST", body: "{}" });
+        setPreview(updated);
+        setPreviewSource("cart");
+      } catch (error) {
+        setPaymentError(error instanceof Error ? error.message : "Refresh your order review.");
+      }
     }
   }
 
@@ -652,10 +1029,43 @@ export default function GenieApp() {
     addActivity("Order Review is ready", "done");
   }
 
+  async function cancelOrderPreview() {
+    if (!preview || checkoutBusy) return;
+    setCheckoutBusy(true);
+    setPaymentError("");
+    setShoppingError("");
+    const activityId = addActivity("Canceling the order preview", "working");
+    try {
+      const result = await api<{ cart: Cart }>("/api/orders/preview", { method: "DELETE" });
+      setCart(result.cart);
+      setPreview(null);
+      setPreviewSource("cart");
+      setHighValueConfirmed(false);
+      setCartOpen(false);
+      setView("home");
+      setMessages((current) => [...current, {
+        role: "assistant",
+        content: "I canceled the order preview and cleared the selected dishes from your cart. You can choose another dish whenever you're ready.",
+      }]);
+      updateActivity(activityId, "done", "The preview was canceled and the cart was cleared.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Could not cancel the order preview.";
+      setChatError(message);
+      updateActivity(activityId, "error", message);
+    } finally {
+      setCheckoutBusy(false);
+    }
+  }
+
   function continueToPayment() {
-    if (!preview) return;
+    if (!preview || !preview.deliveryLocation.hasPin || confirmedLocation !== preview.confirmationId) return;
     if (preview.requiresAdditionalConfirmation && !highValueConfirmed) {
       setPaymentError("Please explicitly approve this order above ₹2,000 before continuing.");
+      return;
+    }
+    if (Date.parse(preview.expiresAt) <= Date.now()) {
+      setPreview(null);
+      setPaymentError("Preview expired. Review your order again.");
       return;
     }
     setPaymentError("");
@@ -665,7 +1075,7 @@ export default function GenieApp() {
   }
 
   async function completeDemoPayment() {
-    if (!preview || !profile) return;
+    if (!preview || !profile || !preview.deliveryLocation.hasPin || confirmedLocation !== preview.confirmationId) return;
     setCheckoutBusy(true);
     setPaymentError("");
     const activityId = addActivity(
@@ -677,13 +1087,14 @@ export default function GenieApp() {
       if (previewSource === "chat" && sessionId) {
         order = await api<Order>("/api/chat/confirm", {
           method: "POST",
-          body: JSON.stringify({ sessionId, highValueConfirmed }),
+          body: JSON.stringify({ sessionId, confirmationId: preview.confirmationId, deliveryConfirmed: true, highValueConfirmed }),
         });
       } else {
         order = await api<Order>("/api/orders/place", {
           method: "POST",
           body: JSON.stringify({
             confirmationId: preview.confirmationId,
+            deliveryConfirmed: true,
             highValueConfirmed,
           }),
         });
@@ -694,7 +1105,10 @@ export default function GenieApp() {
         status: paymentMethod === "cod" ? "DUE_ON_DELIVERY" : "DEMO_PAID",
       };
       setPaymentSummary(summary);
+      orderStatusesRef.current.set(order.id, order.status);
+      ordersInitializedRef.current = true;
       setOrders((current) => [order, ...current.filter((item) => item.id !== order.id)]);
+      publishNotification({ kind: "order", title: "Order placed", message: `Order #${order.id.slice(0, 8)} has been placed.`, orderId: order.id });
       setPreview(null);
       setHighValueConfirmed(false);
       addActivity("Order placed", "done");
@@ -708,6 +1122,11 @@ export default function GenieApp() {
     } catch (error) {
       const message = error instanceof Error ? error.message : "Checkout could not be completed.";
       setPaymentError(message);
+      if (/preview|confirmation id|delivery location|delivery pin/i.test(message)) {
+        setPreview(null);
+        setConfirmedLocation(null);
+        setView("review");
+      }
       updateActivity(activityId, "error", message);
     } finally {
       setCheckoutBusy(false);
@@ -718,6 +1137,13 @@ export default function GenieApp() {
     event.preventDefault();
     const text = draft.trim();
     if (!text || chatBusy) return;
+    if (preview && previewDeclineMessage(text)) {
+      setDraft("");
+      setChatError("");
+      setMessages((current) => [...current, { role: "user", content: text }]);
+      void cancelOrderPreview();
+      return;
+    }
     if (preview && approvalMessage(text)) {
       setDraft("");
       setChatError("");
@@ -734,6 +1160,19 @@ export default function GenieApp() {
     setChatBusy(true);
     setMessages((current) => [...current, { role: "user", content: text }]);
     let assistantStarted = false;
+    let assistantCompleted = false;
+    let streamDone = false;
+    const replaceIncompleteReply = () => {
+      if (!assistantStarted || assistantCompleted) return;
+      setMessages((current) => {
+        const next = [...current];
+        const last = next[next.length - 1];
+        if (last?.role === "assistant") {
+          next[next.length - 1] = { ...last, content: "I couldn't finish that reply. Please try again." };
+        }
+        return next;
+      });
+    };
     try {
       const response = await fetch("/api/chat", {
         method: "POST",
@@ -767,20 +1206,23 @@ export default function GenieApp() {
           setSessionId(data.sessionId);
           window.localStorage.setItem("twiggy-session", data.sessionId);
         } else if (eventName === "text" && typeof data.text === "string") {
+          assistantCompleted = true;
+          const suggestions = Array.isArray(data.suggestions) ? data.suggestions as ChatDishSuggestion[] : undefined;
           if (!assistantStarted) {
             assistantStarted = true;
-            setMessages((current) => [...current, { role: "assistant", content: data.text as string }]);
+            setMessages((current) => [...current, { role: "assistant", content: data.text as string, ...(suggestions ? { suggestions } : {}) }]);
           } else {
             setMessages((current) => {
               const next = [...current];
               const last = next[next.length - 1];
               if (last?.role === "assistant") {
-                next[next.length - 1] = { ...last, content: last.content + (data.text as string) };
+                next[next.length - 1] = { ...last, content: data.text as string, ...(suggestions ? { suggestions } : {}) };
               }
               return next;
             });
           }
         } else if (eventName === "tool_start") {
+          setActivityExpanded(true);
           const toolName = String(data.name);
           const details = data.arguments === undefined ? undefined : JSON.stringify(data.arguments, null, 2);
           addActivity(activityTitle(toolName), "working", details, toolName);
@@ -847,7 +1289,11 @@ export default function GenieApp() {
             setChatError(error instanceof Error ? error.message : "Could not refresh your order.");
           });
         } else if (eventName === "error") {
-          setChatError(String(data.message));
+          const message = String(data.message);
+          setChatError(message);
+          replaceIncompleteReply();
+        } else if (eventName === "done") {
+          streamDone = true;
         }
       };
 
@@ -860,7 +1306,12 @@ export default function GenieApp() {
         for (const block of blocks) handleBlock(block);
       }
       if (buffer.trim()) handleBlock(buffer);
+      if (!streamDone) {
+        replaceIncompleteReply();
+        throw new Error("Genie's response ended before completion. Please try again.");
+      }
     } catch (error) {
+      replaceIncompleteReply();
       const message = error instanceof Error ? error.message : "Chat request failed.";
       setChatError(message);
       updateActivity(requestActivityId, "error", message);
@@ -877,6 +1328,24 @@ export default function GenieApp() {
         setChatError(error instanceof Error ? error.message : "Could not refresh the cart or orders.");
       });
     }
+  }
+
+  function trackingControls(order: Order) {
+    if (order.status === "CANCELLED") return null;
+    const expanded = trackingId === order.id;
+    return (
+      <>
+        <div className="order-actions">
+          <button type="button" aria-expanded={expanded} onClick={() => {
+            setTrackingId(expanded ? null : order.id);
+            if (!expanded) void refreshOrder(order.id);
+          }}>{expanded ? "Close map" : "Track order"}</button>
+          {["PLACED", "ACCEPTED", "PREPARING"].includes(order.status) &&
+            <button onClick={() => void cancelOrder(order.id)}>Cancel order</button>}
+        </div>
+        {expanded && <TwiggyMap api={api} order={order} />}
+      </>
+    );
   }
 
   async function refreshOrder(orderId: string) {
@@ -897,12 +1366,15 @@ export default function GenieApp() {
     }
   }
 
+  const signupCityPack = getCityPack(city);
+
   if (!token || !profile) {
     return (
-      <main className="auth-page">
+      <main className="auth-page" data-city={signupCityPack?.id} style={cityBackdropStyle(signupCityPack?.artwork.background)}>
         <div className="auth-layout">
           <section className="auth-story">
             <BrandLockup />
+            <CityIdentityRibbon cityName={city} pack={signupCityPack} />
             <div className="auth-story-copy">
               <p className="eyebrow">GOOD FOOD, YOUR WAY</p>
               <h1>Find your next <span>favourite.</span></h1>
@@ -912,7 +1384,17 @@ export default function GenieApp() {
                 <span><i>✓</i> Your allergens checked before adding</span>
                 <span><i>✓</i> You approve every order</span>
               </div>
-              <div className="auth-food-art" aria-hidden="true"><span>🍛</span><span>🥞</span><span>🫓</span></div>
+              {signupCityPack?.artwork.kitchenSpeciality && (
+                <div className="auth-kitchen-art" aria-hidden="true">
+                  <AnimatedCityArtwork
+                    fallback={signupCityPack.artwork.kitchenSpeciality}
+                    frames={signupCityPack.artworkFrames?.kitchenSpeciality}
+                    alt=""
+                    fill
+                    sizes="220px"
+                  />
+                </div>
+              )}
             </div>
             <p className="auth-story-foot">Meet Genie, your food-ordering assistant.</p>
           </section>
@@ -931,7 +1413,8 @@ export default function GenieApp() {
                 <>
                   <div className="field-row">
                     <label>Diet
-                      <select value={diet} onChange={(event) => setDiet(event.target.value)}>
+                      <select required value={diet} onChange={(event) => setDiet(event.target.value)}>
+                        <option value="" disabled>Select your diet</option>
                         <option value="veg">Vegetarian</option>
                         <option value="jain">Jain</option>
                         <option value="eggetarian">Eggetarian</option>
@@ -945,7 +1428,7 @@ export default function GenieApp() {
                     </label>
                   </div>
                   <label>Delivery address
-                    <input value={address} onChange={(event) => setAddress(event.target.value)} placeholder="Street address, area" required />
+                    <input value={address} onChange={(event) => setAddress(event.target.value)} placeholder="Add this when you’re ready to order" />
                   </label>
                   <label>Allergens <span className="label-note">comma separated</span>
                     <input value={allergens} onChange={(event) => setAllergens(event.target.value)} placeholder="peanut, dairy" />
@@ -964,8 +1447,13 @@ export default function GenieApp() {
     );
   }
 
-  const recommendedRestaurants = restaurants.slice(0, 8);
+  const recommendedRestaurants = showAllRestaurants ? restaurants : restaurants.slice(0, 8);
   const recommendedDishes = feedDishes.slice(0, 8);
+  const cityPack = getCityPack(profile.city);
+  const { currentOrders, pastOrders } = splitOrdersForDisplay(orders);
+  const currentPaymentSummary = paymentSummary && currentOrders.some(
+    (order) => order.id === paymentSummary.orderId,
+  ) ? paymentSummary : null;
   const searchDishes = feedDishes.filter((dish) => {
     const query = activeSearch.toLowerCase();
     return dish.name.toLowerCase().includes(query) || dish.cuisine.toLowerCase().includes(query);
@@ -973,9 +1461,57 @@ export default function GenieApp() {
   const widgetStyle = !chatMaximized && widgetPosition
     ? { left: `${widgetPosition.x}px`, top: `${widgetPosition.y}px` }
     : undefined;
+  const restaurantHeroImage = restaurantDishes[0] ? getDishImage(restaurantDishes[0].name) : undefined;
+  const unreadNotificationCount = notifications.filter((item) => !item.read).length;
 
+  const accountLinks = (Object.keys(accountTabs) as AccountTab[]).map(key => (
+    <button type="button" key={key} onClick={() => showAccount(key)}
+      className={view === "profile" && accountTab === key ? "selected" : ""}>
+      <AccountIcon name={key} />{accountTabs[key]}
+    </button>
+  ));
+  const theme = pendingTheme ?? profile.account?.theme ?? "light";
+  async function changeTheme(value: "light" | "dark" | "system") {
+    if (value === theme || pendingTheme) return;
+    setPendingTheme(value);
+    setThemeError("");
+    try {
+      const { user } = await api<{ user: UserProfile }>("/api/profile", {
+        method: "PATCH", body: JSON.stringify({ account: { theme: value } }),
+      });
+      setProfile(current => current?.id === user.id
+        ? { ...current, account: { ...current.account, theme: user.account?.theme } }
+        : current);
+    } catch {
+      setThemeError("Couldn’t save appearance. Please try again.");
+    } finally {
+      setPendingTheme(null);
+    }
+  }
+
+  const themeControl = (
+    <div className="theme-options">
+      <div role="group" aria-label="Appearance">
+        {([
+          ["light", "Light mode", "M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"],
+          ["dark", "Dark mode", "M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"],
+          ["system", "Use system theme", "M5 4h14q2 0 2 2v9q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM12 17v4m-4 0h8"],
+        ] as const).map(([value, label, path]) => (
+          <button key={value} type="button" title={label} aria-label={label}
+            aria-pressed={theme === value} aria-disabled={pendingTheme !== null}
+            onClick={() => void changeTheme(value)}>
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20"
+              fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d={path} />
+            </svg>
+          </button>
+        ))}
+      </div>
+      {themeError && <small role="alert">{themeError}</small>}
+    </div>
+  );
   return (
-    <main className="app-shell">
+    <main className="app-shell" data-theme={theme === "system" ? deviceDark ? "dark" : "light" : theme} data-city={cityPack?.id} style={cityBackdropStyle(cityPack?.artwork.background)}>
       <header className="topbar">
         <button className="brand-button" onClick={() => setView("home")} aria-label="Twiggy home">
           <BrandLockup />
@@ -986,27 +1522,158 @@ export default function GenieApp() {
           <button className={view === "orders" ? "selected" : ""} onClick={() => { setView("orders"); void refreshOrders(); }}>Orders</button>
           <button className="cart-nav-button" onClick={() => setCartOpen(true)}>Cart <b>{cart?.items.length ?? 0}</b></button>
         </nav>
-        <button className="profile-trigger" onClick={() => setView("profile")} aria-label="Open profile">
-          <span className="avatar">{profile.email.slice(0, 1).toUpperCase()}</span>
-          <span className="profile-trigger-copy"><strong>{profile.email.split("@")[0]}</strong><small>{profile.city}</small></span>
-        </button>
+        <div className="topbar-actions">
+        <div className="notification-wrap">
+          <button
+            className="notification-trigger"
+            aria-label={unreadNotificationCount ? `Notifications, ${unreadNotificationCount} unread` : "Notifications"}
+            aria-haspopup="dialog"
+            aria-expanded={notificationsOpen}
+            onClick={() => setNotificationsOpen((open) => !open)}
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 9a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4" /></svg>
+            {unreadNotificationCount > 0 && <span className="notification-badge">{unreadNotificationCount > 9 ? "9+" : unreadNotificationCount}</span>}
+          </button>
+          {notificationsOpen && (
+            <section className="notification-menu" role="dialog" aria-label="Notifications">
+              <header><div><strong>Notifications</strong><small>{unreadNotificationCount ? `${unreadNotificationCount} unread` : "You're all caught up"}</small></div>{unreadNotificationCount > 0 && <button onClick={() => setNotifications((current) => current.map((item) => ({ ...item, read: true })))}>Mark all read</button>}</header>
+              {notifications.length ? (
+                <ul>
+                  {notifications.slice(0, 12).map((item) => (
+                    <li key={item.id}>
+                      <button className={item.read ? "notification-item" : "notification-item unread"} onClick={() => {
+                        setNotifications((current) => current.map((entry) => entry.id === item.id ? { ...entry, read: true } : entry));
+                        setNotificationsOpen(false);
+                        if (item.kind === "order") { setView("orders"); void refreshOrders(); }
+                        else setCartOpen(true);
+                      }}>
+                        <span className={`notification-item-icon notification-${item.kind}`} aria-hidden="true">{cityPack?.artwork.noticeBoard ? <AnimatedCityArtwork fallback={cityPack.artwork.noticeBoard} frames={cityPack.artworkFrames?.noticeBoard} animate={!item.read} alt="" fill sizes="48px" /> : "⌁"}</span>
+                        <span className="notification-item-copy"><strong>{item.title}</strong><small>{item.message}</small><time dateTime={item.createdAt}>{new Date(item.createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</time></span>
+                        {!item.read && <i aria-label="Unread" />}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="notification-empty">Cart and order updates will appear here.</p>}
+            </section>
+          )}
+        </div>
+        <div className="profile-area" ref={accountRef}>
+          <button className="profile-trigger" onClick={() => setAccountOpen(open => !open)}
+            aria-expanded={accountOpen} aria-controls="account-options" aria-label={`Open profile for ${profile.email}`}>
+            <ProfileAvatar email={profile.email} pack={cityPack} />
+            <span className="profile-trigger-copy">
+              <strong>{profile.account?.name || profile.email}</strong>
+              <small className="profile-city-copy">
+                {cityPack?.cityName ?? profile.city}
+                {cityPack && <span lang={cityPack.language}>{cityPack.nativeName}</span>}
+              </small>
+            </span>
+            <svg className="account-caret" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5" stroke="currentColor" strokeWidth="1.7" fill="none" /></svg>
+          </button>
+          {accountOpen && <nav id="account-options" className="account-options" aria-label="Account options">
+            {accountLinks}
+            {themeControl}
+            <button className="account-exit" onClick={signOut}><AccountIcon name="exit" />Sign out</button>
+          </nav>}
+        </div>
+        <div className="mobile-menu-wrap" ref={mobileMenuRef}>
+          <button
+            className="profile-trigger mobile-menu-trigger"
+            aria-label="Open navigation menu"
+            aria-haspopup="menu"
+            aria-expanded={mobileMenuOpen}
+            aria-controls="mobile-navigation-menu"
+            onClick={() => setMobileMenuOpen((open) => !open)}
+          >
+            <ProfileAvatar email={profile.email} pack={cityPack} />
+            <span className="profile-trigger-copy">
+              <strong>{profile.account?.name || profile.email}</strong>
+              <small className="profile-city-copy">
+                {cityPack?.cityName ?? profile.city}
+                {cityPack && <span lang={cityPack.language}>{cityPack.nativeName}</span>}
+              </small>
+            </span>
+          </button>
+          {mobileMenuOpen && (
+            <nav id="mobile-navigation-menu" className="mobile-menu" aria-label="Mobile navigation">
+              <button className={view === "home" ? "selected" : ""} onClick={() => { setView("home"); setMobileMenuOpen(false); }}>Home</button>
+              <button onClick={() => { setView("home"); setChatOpen(true); setChatMinimized(false); setMobileMenuOpen(false); }}>Ask Genie <span aria-hidden="true">✦</span></button>
+              <button className={view === "orders" ? "selected" : ""} onClick={() => { setView("orders"); void refreshOrders(); setMobileMenuOpen(false); }}>Orders</button>
+              <button onClick={() => { setCartOpen(true); setMobileMenuOpen(false); }}>Cart <b>{cart?.items.length ?? 0}</b></button>
+              {accountLinks}
+              {themeControl}
+              <button className="mobile-menu-logout" onClick={signOut}>Sign out</button>
+            </nav>
+          )}
+        </div>
+        </div>
       </header>
+
+      {toastNotification && (
+        <div className="notification-toast" role="status" aria-live="polite">
+          <span aria-hidden="true">{cityPack?.artwork.noticeBoard ? <AnimatedCityArtwork fallback={cityPack.artwork.noticeBoard} frames={cityPack.artworkFrames?.noticeBoard} animate={!toastNotification.read} alt="" fill sizes="30px" /> : "⌁"}</span>
+          <div><strong>{toastNotification.title}</strong><small>{toastNotification.message}</small></div>
+          <button aria-label="Dismiss notification" onClick={() => setToastNotification(null)}>×</button>
+        </div>
+      )}
 
       <div className="page-content">
         {view === "home" && (
           <section className="discovery-page">
-            <div className="discovery-hero">
-              <div>
-                <p className="eyebrow">GOOD FOOD IN {profile.city.toUpperCase()}</p>
+            <section className="city-hero">
+              <div className="city-hero-copy">
+                <div className="city-hero-heading">
+                  {cityPack?.artwork.kitchenSpeciality && (
+                    <span className="city-hero-kitchen-icon" aria-hidden="true">
+                      <AnimatedCityArtwork
+                        fallback={cityPack.artwork.kitchenSpeciality}
+                        frames={cityPack.artworkFrames?.kitchenSpeciality}
+                        alt=""
+                        fill
+                        sizes="72px"
+                      />
+                    </span>
+                  )}
+                  <div className="city-hero-heading-copy">
+                    {cityPack && (
+                      <p className="city-hero-localized" lang={cityPack.language}>
+                        {cityPack.heroGreeting}
+                      </p>
+                    )}
+                    <p className="eyebrow">GOOD FOOD IN {profile.city.toUpperCase()}</p>
+                  </div>
+                </div>
                 <h1>What sounds <span>delicious?</span></h1>
                 <p className="muted">A little inspiration, picked for you.</p>
+                <button
+                  className="primary-button hero-genie-button"
+                  onClick={() => { setChatOpen(true); setChatMinimized(false); }}
+                >
+                  Ask Genie <span aria-hidden="true">→</span>
+                </button>
               </div>
-              <div className="hero-genie-card">
-                <span className="genie-orb">✦</span>
-                <div><strong>Need a hand?</strong><small>Tell Genie what you’re craving.</small></div>
-                <button onClick={() => { setChatOpen(true); setChatMinimized(false); }}>Ask Genie <span>→</span></button>
+              {cityPack?.artwork.banner ? (
+                <div className="city-hero-art">
+                  <Image
+                    src={cityPack.artwork.banner}
+                    alt=""
+                    fill
+                    preload
+                    sizes="(max-width: 740px) 100vw, 52vw"
+                  />
+                </div>
+              ) : <div className="city-hero-art city-hero-art-neutral" aria-hidden="true" />}
+            </section>
+
+            {noticeVisible && (
+              <div className={`city-toast${noticeExpanded ? " is-expanded" : ""}`} aria-live="polite">
+                <CityNotice pack={cityPack}>
+                  <strong>Good food, your way</strong>
+                  <span>Your city sets the scene. Your preferences shape every recommendation.</span>
+                </CityNotice>
               </div>
-            </div>
+            )}
 
             <form className="discovery-search" onSubmit={(event) => void submitSearch(event)}>
               <span aria-hidden="true">⌕</span>
@@ -1037,70 +1704,109 @@ export default function GenieApp() {
             {shoppingError && <p className="page-error" role="alert">{shoppingError}</p>}
 
             {activeSearch ? (
-              <section className="feed-section search-results">
-                <div className="section-heading">
-                  <div><p className="eyebrow">SEARCH RESULTS</p><h2>Matches for “{activeSearch}”</h2></div>
-                  <span>{restaurants.length} restaurants</span>
-                </div>
-                {discoveryBusy ? <p className="feed-message">Searching Twiggy’s menu…</p> : (
-                  <>
-                    <div className="restaurant-grid">
-                      {restaurants.slice(0, 12).map((restaurant) => (
-                        <RestaurantTile key={restaurant.id} restaurant={restaurant} onOpen={() => void openRestaurant(restaurant)} />
-                      ))}
-                    </div>
-                    <div className="dish-shelf">
-                      {searchDishes.slice(0, 12).map((dish) => (
-                        <DishTile
-                          key={dish.id}
-                          dish={dish}
-                          budget={profile.budget}
-                          busy={shoppingBusy === dish.id}
-                          onAdd={() => void addDishToCart(dish.id, dish.name)}
+              <>
+                <section className="feed-section search-results">
+                  <div className="section-heading">
+                    <div><p className="eyebrow">SEARCH RESULTS</p><h2>Matches for “{activeSearch}”</h2></div>
+                    <span>{restaurants.length} restaurants</span>
+                  </div>
+                  {discoveryBusy ? <p className="feed-message">Searching Twiggy’s menu…</p> : (
+                    <>
+                      <div className="restaurant-grid">
+                        {restaurants.slice(0, 12).map((restaurant) => (
+                          <RestaurantTile key={restaurant.id} restaurant={restaurant} onOpen={() => void openRestaurant(restaurant)} />
+                        ))}
+                      </div>
+                      <div className="dish-shelf">
+                        {searchDishes.slice(0, 12).map((dish) => (
+                          <DishTile
+                            key={dish.id}
+                            dish={dish}
+                            budget={profile.budget}
+                            busy={shoppingBusy === dish.id}
+                            onAdd={() => void addDishToCart(dish.id, dish.name)}
+                          />
+                        ))}
+                      </div>
+                      {!restaurants.length && !searchDishes.length && (
+                        <CityEmptyState
+                          pack={cityPack}
+                          title="No matches yet"
+                          description={`No matching restaurants or dishes in ${profile.city} yet.`}
                         />
-                      ))}
-                    </div>
-                    {!restaurants.length && <p className="feed-message">No matching restaurants or dishes in {profile.city} yet.</p>}
-                  </>
-                )}
-              </section>
+                      )}
+                    </>
+                  )}
+                </section>
+                <CityDivider pack={cityPack} />
+              </>
             ) : (
               <>
                 <section className="feed-section">
                   <div className="section-heading">
                     <div><p className="eyebrow">HANDPICKED FOR YOU</p><h2>Recommended restaurants</h2></div>
-                    <span>Top rated · fastest delivery</span>
+                    <span>{discoveryBusy ? "Loading restaurants…" : `${showAllRestaurants ? restaurants.length : Math.min(8, restaurants.length)} of ${restaurants.length} open restaurants · top rated first`}</span>
                   </div>
+                  {!discoveryBusy && restaurants.length > 0 && <TwiggyMap api={api} restaurants={restaurants} />}
                   {discoveryBusy ? <p className="feed-message">Finding great spots around you…</p> : (
                     <div className="restaurant-grid">
                       {recommendedRestaurants.map((restaurant) => (
                         <RestaurantTile key={restaurant.id} restaurant={restaurant} onOpen={() => void openRestaurant(restaurant)} />
                       ))}
-                      {!recommendedRestaurants.length && <p className="feed-message">No open restaurants with dishes matching your profile were found in {profile.city}.</p>}
+                      {!recommendedRestaurants.length && (
+                        <CityEmptyState
+                          pack={cityPack}
+                          title="No restaurants found"
+                          description={`No open restaurants with dishes matching your profile were found in ${profile.city}.`}
+                        />
+                      )}
+                    </div>
+                  )}
+                  {!discoveryBusy && restaurants.length > 8 && (
+                    <div className="restaurant-view-all-row">
+                      <button
+                        type="button"
+                        className="restaurant-view-all-button"
+                        aria-expanded={showAllRestaurants}
+                        onClick={() => setShowAllRestaurants((showAll) => !showAll)}
+                      >
+                        {showAllRestaurants ? "Show fewer restaurants" : "View all restaurants"}
+                        <span aria-hidden="true">{showAllRestaurants ? "↑" : "→"}</span>
+                      </button>
                     </div>
                   )}
                 </section>
+                <CityDivider pack={cityPack} />
 
                 <section className="feed-section">
                   <div className="section-heading">
-                    <div><p className="eyebrow">A LITTLE SOMETHING FOR TODAY</p><h2>Today’s picks</h2></div>
+                    <div className="section-heading-title"><p className="eyebrow">A LITTLE SOMETHING FOR TODAY</p><h2>Today’s picks</h2></div>
                     <span>Based on your profile · not discounts</span>
                   </div>
                   {discoveryBusy ? <p className="feed-message">Finding dishes you might love…</p> : (
-                    <div className="dish-shelf">
-                      {recommendedDishes.map((dish) => (
-                        <DishTile
-                          key={dish.id}
-                          dish={dish}
-                          budget={profile.budget}
-                          busy={shoppingBusy === dish.id}
-                          onAdd={() => void addDishToCart(dish.id, dish.name)}
-                        />
-                      ))}
-                      {!recommendedDishes.length && <p className="feed-message">No dishes are available for your current profile in {profile.city}.</p>}
-                    </div>
+                    <CitySectionFrame pack={cityPack}>
+                      <div className="dish-shelf dish-shelf--centered">
+                        {recommendedDishes.map((dish) => (
+                          <DishTile
+                            key={dish.id}
+                            dish={dish}
+                            budget={profile.budget}
+                            busy={shoppingBusy === dish.id}
+                            onAdd={() => void addDishToCart(dish.id, dish.name)}
+                          />
+                        ))}
+                        {!recommendedDishes.length && (
+                          <CityEmptyState
+                            pack={cityPack}
+                            title="No dishes to show yet"
+                            description={`No dishes are available for your current profile in ${profile.city}.`}
+                          />
+                        )}
+                      </div>
+                    </CitySectionFrame>
                   )}
                 </section>
+                <CityDivider pack={cityPack} />
 
                 {discoveryCategories.map((category) => {
                   const categoryDishes = feedDishes.filter((dish) => getDishCategories(dish.name).includes(category.id));
@@ -1121,7 +1827,14 @@ export default function GenieApp() {
                             />
                           ))}
                         </div>
-                      ) : <p className="feed-message">No clear {category.title.toLowerCase()} matches are currently available in {profile.city}.</p>}
+                      ) : (
+                        <CityEmptyState
+                          pack={cityPack}
+                          title={`No ${category.title.toLowerCase()} matches`}
+                          description={`No clear ${category.title.toLowerCase()} matches are currently available in ${profile.city}.`}
+                        />
+                      )}
+                      <CityDivider pack={cityPack} />
                     </section>
                   );
                 })}
@@ -1129,74 +1842,144 @@ export default function GenieApp() {
             )}
           </section>
         )}
+        {view === "restaurant" && (
+          <section className="restaurant-page">
+            <button className="back-link" onClick={() => setView("home")}>← Back to restaurants</button>
+            {restaurantPageLoading && <p className="feed-message">Loading restaurant details and menu…</p>}
+            {restaurantPageError && <p className="page-error" role="alert">{restaurantPageError}</p>}
+            {restaurantDetails && (
+              <>
+                <section className="restaurant-detail-hero">
+                  {restaurantHeroImage ? (
+                    <Image src={restaurantHeroImage.imageUrl} alt={restaurantHeroImage.alt} fill unoptimized sizes="(max-width: 740px) 100vw, 1240px" />
+                  ) : cityPack?.artwork.banner ? (
+                    <Image src={cityPack.artwork.banner} alt="" fill sizes="(max-width: 740px) 100vw, 1240px" />
+                  ) : null}
+                  <div className="restaurant-detail-hero-shade" />
+                  <div className="restaurant-detail-brand">
+                    <span className="restaurant-detail-logo" aria-hidden="true">{restaurantDetails.name.split(/\s+/).slice(0, 2).map((part) => part[0]?.toUpperCase() ?? "").join("")}</span>
+                    <div>
+                      <p>{restaurantDetails.cuisine} · {restaurantDetails.city}</p>
+                      <h1>{restaurantDetails.name}</h1>
+                      <span className="restaurant-detail-rating">★ {restaurantDetails.rating.toFixed(1)} <i /> {restaurantDetails.isOpen ? "Open now" : "Closed now"}</span>
+                    </div>
+                  </div>
+                </section>
+
+                <div className="restaurant-detail-summary">
+                  <div>
+                    <p className="eyebrow">ABOUT THIS RESTAURANT</p>
+                    <p className="restaurant-description">{restaurantDetails.description}</p>
+                  </div>
+                  <div className="restaurant-location-card">
+                    <span aria-hidden="true">⌖</span>
+                    <div><strong>Delivery area</strong><small>{restaurantDetails.city}</small><small>Street address isn’t included in the restaurant data.</small></div>
+                  </div>
+                </div>
+
+                <section className="restaurant-menu-section">
+                  <div className="restaurant-page-section-heading"><div><p className="eyebrow">FRESH FROM THE KITCHEN</p><h2>Menu</h2></div><span>{restaurantDishes.length} dishes</span></div>
+                  {restaurantDishes.length ? (
+                    <ul className="restaurant-menu-list">
+                      {restaurantDishes.map((dish) => (
+                        <li key={dish.id}>
+                          <div className="restaurant-menu-copy">
+                            <strong>{dish.name}</strong>
+                            <small>{dish.vegType} · {dish.prepMinutes} min prep · ★ {dish.rating.toFixed(1)}</small>
+                            {dish.allergens.length > 0 && <small>Contains: {dish.allergens.join(", ")}</small>}
+                          </div>
+                          <div className="restaurant-menu-action">
+                            <strong>₹{dish.price}</strong>
+                            <span className="add-button-tooltip" aria-label={dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen) ? `Cannot add ${dish.name}: ${dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen)}` : undefined} tabIndex={dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen) ? 0 : undefined}>
+                              <button className="add-dish-button" disabled={shoppingBusy === dish.id || Boolean(dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen))} onClick={() => void addDishToCart(dish.id, dish.name)}>{shoppingBusy === dish.id ? "Adding…" : "Add to cart"}</button>
+                              {dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen) && <span className="add-button-hint" role="tooltip">{dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen)}</span>}
+                            </span>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : !restaurantPageLoading ? <CityEmptyState pack={cityPack} title="Menu unavailable" description="This restaurant has no menu items to show right now." /> : null}
+                  {shoppingError && <p className="page-error" role="alert">{shoppingError}</p>}
+                </section>
+
+                <section className="restaurant-reviews-section">
+                  <div className="restaurant-page-section-heading"><div><p className="eyebrow">DINER FEEDBACK</p><h2>Ratings & reviews</h2></div><span className="restaurant-review-score">★ {restaurantDetails.rating.toFixed(1)} / 5</span></div>
+                  <div className="restaurant-review-empty"><span aria-hidden="true">✦</span><div><strong>Restaurant rating</strong><p>This is the rating supplied in the restaurant catalogue. Written customer comments aren’t included in the available data.</p></div></div>
+                </section>
+              </>
+            )}
+          </section>
+        )}
         {view === "profile" && (
-          <section className="account-page">
-            <button className="back-link" onClick={() => setView("home")}>← Back to Home</button>
-            <div className="account-heading"><p className="eyebrow">YOUR ACCOUNT</p><h1>Profile & preferences</h1><p className="muted">These details shape your recommendations and keep every order personal.</p></div>
-            {profileForm ? (
-              <form className="settings-card" onSubmit={(event) => void saveProfile(event)}>
-                <label>Email address<input value={profile.email} readOnly /></label>
-                <div className="field-row">
-                  <label>Diet
-                    <select value={profileForm.diet} onChange={(event) => setProfileForm({ ...profileForm, diet: event.target.value })}>
-                      <option value="veg">Vegetarian</option>
-                      <option value="jain">Jain</option>
-                      <option value="eggetarian">Eggetarian</option>
-                      <option value="nonveg">Non-vegetarian</option>
-                    </select>
-                  </label>
-                  <label>City
-                    <select value={profileForm.city} onChange={(event) => setProfileForm({ ...profileForm, city: event.target.value })}>
-                      {cities.map((item) => <option key={item}>{item}</option>)}
-                    </select>
-                  </label>
-                </div>
-                <label>Allergens <span className="label-note">comma separated</span>
-                  <input value={profileForm.allergens} onChange={(event) => setProfileForm({ ...profileForm, allergens: event.target.value })} placeholder="peanut, dairy" />
-                </label>
-                <label>Delivery address
-                  <input value={profileForm.address} onChange={(event) => setProfileForm({ ...profileForm, address: event.target.value })} required />
-                </label>
-                <label>Default budget (₹)
-                  <input type="number" min="0" max="100000" step="1" value={profileForm.budget} onChange={(event) => setProfileForm({ ...profileForm, budget: event.target.value })} required />
-                </label>
-                {profileError && <p className="page-error" role="alert">{profileError}</p>}
-                <div className="settings-actions">
-                  <button className="primary-button" disabled={profileSaving}>{profileSaving ? "Saving…" : "Save preferences"}</button>
-                  <button className="secondary-button" type="button" onClick={signOut}>Log out</button>
-                </div>
-              </form>
-            ) : <p className="feed-message">Loading your profile…</p>}
+          <section className="account-page account-hub">
+            <button className="back-link" onClick={() => {
+              setView(editingDelivery ? "review" : "home");
+              setEditingDelivery(false);
+            }}>← {editingDelivery ? "Back to order review" : "Back to Home"}</button>
+            <div className="account-heading">
+              <p className="eyebrow">{editingDelivery ? "CHECKOUT" : "YOUR ACCOUNT"}</p>
+              <h1>{accountTabs[accountTab]}</h1>
+              <p className="muted">{accountTab === "profile" ? "Manage your personal details and delivery address."
+                : accountTab === "preferences" ? "Manage your diet, budget and allergens."
+                : editingDelivery ? "The selected address becomes your default. Review your updated ETA before payment."
+                : "Save places you order to and choose a default for checkout."}</p>
+            </div>
+            <AccountPanel key={accountTab + String(editingDelivery)} profile={profile} tab={accountTab}
+              cities={cities} api={api} checkout={editingDelivery} save={saveAccount}
+              navigate={showAccount} />
           </section>
         )}
 
         {view === "orders" && (
           <section className="account-page orders-page">
-            <div className="account-heading"><p className="eyebrow">YOUR TWIGGY ORDERS</p><h1>Order history</h1><p className="muted">Track your delivery or manage an order that is still being prepared.</p></div>
-            {paymentSummary && (
+            <div className="account-heading"><p className="eyebrow">YOUR TWIGGY ORDERS</p><h1>Current orders</h1><p className="muted">Follow orders in progress. Your latest delivery stays here until you place another order.</p></div>
+            {currentPaymentSummary && (
               <div className="order-success-banner">
                 <span>✓</span>
-                <div><strong>Order placed</strong><small>{paymentSummary.status === "DEMO_PAID" ? "Demo payment completed — no real charge was made." : "Cash on delivery — payment is due when your order arrives."}</small></div>
+                <div><strong>Order placed</strong><small>{currentPaymentSummary.status === "DEMO_PAID" ? "Demo payment completed — no real charge was made." : "Cash on delivery — payment is due when your order arrives."}</small></div>
               </div>
             )}
-            {orders.length ? (
+            {currentOrders.length ? (
               <ul className="orders-list-page">
-                {orders.map((order) => (
+                {currentOrders.map((order) => (
                   <li key={order.id}>
                     <div className="order-page-top">
                       <div><p className="eyebrow">ORDER #{order.id.slice(0, 8)}</p><h2>₹{order.totalAmount}</h2></div>
                       <span className={`status status-${order.status.toLowerCase()}`}>{order.status.replaceAll("_", " ")}</span>
                     </div>
                     <p className="order-page-meta">~{order.etaMinutes} min · {new Date(order.createdAt).toLocaleString()}</p>
-                    {paymentSummary?.orderId === order.id && <p className="payment-status-note">{paymentSummary.status === "DEMO_PAID" ? "Demo payment · no real charge" : "Cash on delivery · due on delivery"}</p>}
-                    <div className="order-actions">
-                      <button onClick={() => void refreshOrder(order.id)}>Track order</button>
-                      {["PLACED", "ACCEPTED", "PREPARING"].includes(order.status) && <button onClick={() => void cancelOrder(order.id)}>Cancel order</button>}
-                    </div>
+                    {currentPaymentSummary?.orderId === order.id && <p className="payment-status-note">{currentPaymentSummary.status === "DEMO_PAID" ? "Demo payment · no real charge" : "Cash on delivery · due on delivery"}</p>}
+                    {order.status !== "CANCELLED" && (
+                      <CityOrderTracker pack={cityPack} status={order.status} orderId={order.id} />
+                    )}
+                    {trackingControls(order)}
                   </li>
                 ))}
               </ul>
-            ) : <p className="feed-message">Your placed orders will appear here.</p>}
+            ) : (
+              <CityEmptyState
+                pack={cityPack}
+                title="No orders in progress"
+                description="When you place an order, its journey will appear here."
+              />
+            )}
+            {pastOrders.length > 0 && (
+              <details className="orders-history">
+                <summary>Past orders <span>{pastOrders.length}</span></summary>
+                <ul className="orders-list-page orders-list-past">
+                  {pastOrders.map((order) => (
+                    <li key={order.id}>
+                      <div className="order-page-top">
+                        <div><p className="eyebrow">ORDER #{order.id.slice(0, 8)}</p><h2>₹{order.totalAmount}</h2></div>
+                        <span className={`status status-${order.status.toLowerCase()}`}>{order.status.replaceAll("_", " ")}</span>
+                      </div>
+                      <p className="order-page-meta">~{order.etaMinutes} min · {new Date(order.createdAt).toLocaleString()}</p>
+                      {trackingControls(order)}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
           </section>
         )}
 
@@ -1207,6 +1990,21 @@ export default function GenieApp() {
             {preview ? (
               <div className="checkout-card">
                 <div className="checkout-card-heading"><div><p className="eyebrow">FROM {preview.restaurantName.toUpperCase()}</p><h2>Your order</h2></div><strong>₹{preview.totalAmount}</strong></div>
+                <section className="delivery-review">
+                  <h3>Where should we deliver?</h3>
+                  <p>{preview.deliveryLocation.address || "No address saved"} · {preview.deliveryLocation.city}</p>
+                  {preview.deliveryLocation.hasPin ? (
+                    <label className="confirm-check">
+                      <input type="checkbox" checked={confirmedLocation === preview.confirmationId}
+                        onChange={e => setConfirmedLocation(e.target.checked ? preview.confirmationId : null)} />
+                      Deliver to this address and saved pin
+                    </label>
+                  ) : <p>Set a delivery pin before continuing to payment.</p>}
+                  <button type="button" className="secondary-button" onClick={() => {
+                    setConfirmedLocation(null);
+                    showAccount("addresses", true);
+                  }}>{preview.deliveryLocation.hasPin ? "Change delivery location" : "Set delivery location"}</button>
+                </section>
                 <p className="checkout-eta">Estimated delivery · about {preview.etaMinutes} min</p>
                 <ul className="checkout-items">
                   {preview.items.map((item) => (
@@ -1219,7 +2017,7 @@ export default function GenieApp() {
                     ? <span className="budget-hint">Above your default budget of ₹{profile.budget}</span>
                     : <span>Within your default budget</span>}
                 </div>
-                <p className="preview-note">Preview expires at {new Date(preview.expiresAt).toLocaleTimeString()}. ETA uses {preview.travelTimeSource === "openrouteservice" ? "road routing" : "a straight-line estimate"}.</p>
+                <p className="preview-note">Preview expires at {new Date(preview.expiresAt).toLocaleTimeString()}. ETA uses {preview.travelTimeSource === "google_routes" ? "Google Maps traffic-aware routing" : "a straight-line estimate"}.</p>
                 {preview.requiresAdditionalConfirmation && (
                   <label className="confirm-check">
                     <input type="checkbox" checked={highValueConfirmed} onChange={(event) => setHighValueConfirmed(event.target.checked)} />
@@ -1227,10 +2025,10 @@ export default function GenieApp() {
                   </label>
                 )}
                 {paymentError && <p className="page-error" role="alert">{paymentError}</p>}
-                <button className="primary-button full-width" disabled={checkoutBusy || (preview.requiresAdditionalConfirmation && !highValueConfirmed)} onClick={continueToPayment}>Confirm order & continue to payment</button>
+                <button className="primary-button full-width" disabled={checkoutBusy || !preview.deliveryLocation.hasPin || confirmedLocation !== preview.confirmationId || (preview.requiresAdditionalConfirmation && !highValueConfirmed)} onClick={continueToPayment}>Confirm order & continue to payment</button>
               </div>
             ) : (
-              <div className="checkout-card"><p>Your preview is no longer available. Review your active cart again.</p><button className="primary-button" onClick={() => void openOrderReview()}>Refresh order review</button></div>
+              <div className="checkout-card">{paymentError && <p role="alert">{paymentError}</p>}<p>Your preview is no longer available. Review your active cart again.</p><button className="primary-button" onClick={() => void openOrderReview()}>Refresh order review</button></div>
             )}
           </section>
         )}
@@ -1242,12 +2040,16 @@ export default function GenieApp() {
             {preview ? (
               <div className="checkout-card payment-card">
                 <div className="checkout-card-heading"><div><p className="eyebrow">ORDER TOTAL</p><h2>{preview.restaurantName}</h2></div><strong>₹{preview.totalAmount}</strong></div>
+                <p>Deliver to {preview.deliveryLocation.address} · {preview.deliveryLocation.city}</p>
                 <div className="payment-options">
                   <label className={paymentMethod === "upi" ? "selected" : ""}><input type="radio" name="payment" value="upi" checked={paymentMethod === "upi"} onChange={() => setPaymentMethod("upi")} /><span><b>UPI</b><small>Simulated demo payment</small></span></label>
                   <label className={paymentMethod === "card" ? "selected" : ""}><input type="radio" name="payment" value="card" checked={paymentMethod === "card"} onChange={() => setPaymentMethod("card")} /><span><b>Card</b><small>Simulated demo payment</small></span></label>
                   <label className={paymentMethod === "cod" ? "selected" : ""}><input type="radio" name="payment" value="cod" checked={paymentMethod === "cod"} onChange={() => setPaymentMethod("cod")} /><span><b>Cash on delivery</b><small>Payment due when the order arrives</small></span></label>
                 </div>
-                <div className="demo-payment-note"><strong>Demo only</strong><span>No card number, UPI ID, or banking details will be requested.</span></div>
+                <CityNotice pack={cityPack}>
+                  <strong>Demo only</strong>
+                  <span>No card number, UPI ID, or banking details will be requested.</span>
+                </CityNotice>
                 {paymentError && <p className="page-error" role="alert">{paymentError}</p>}
                 <button className="primary-button full-width" disabled={checkoutBusy} onClick={() => void completeDemoPayment()}>
                   {checkoutBusy ? "Finishing checkout…" : paymentMethod === "cod" ? "Place order with Cash on Delivery" : "Complete demo payment"}
@@ -1267,35 +2069,54 @@ export default function GenieApp() {
                 <p className="cart-restaurant">{cart.restaurantName}</p>
                 <ul className="cart-list">
                   {cart.items.map((item) => (
-                    <li key={item.id}><span className="item-quantity">{item.quantity}×</span><span className="item-name">{item.name}<small>{item.vegType} · {item.prepMinutes} min prep</small></span><b>₹{item.price * item.quantity}</b></li>
+                    <li key={item.id} className="cart-item-row">
+                      <span className="item-name">{item.name}<small>{item.vegType} · {item.prepMinutes} min prep</small></span>
+                      <div className="cart-item-actions">
+                        <div className="quantity-control" aria-label={`Quantity for ${item.name}`}>
+                          <button
+                            type="button"
+                            aria-label={item.quantity === 1 ? `Remove one ${item.name}` : `Decrease ${item.name} quantity`}
+                            disabled={cartItemBusy === item.id}
+                            onClick={() => void setCartItemQuantity(item, item.quantity - 1)}
+                          >−</button>
+                          <span aria-live="polite">{item.quantity}</span>
+                          <button
+                            type="button"
+                            aria-label={`Increase ${item.name} quantity`}
+                            disabled={cartItemBusy === item.id || item.quantity >= 50}
+                            onClick={() => void setCartItemQuantity(item, item.quantity + 1)}
+                          >+</button>
+                        </div>
+                        <strong>₹{item.price * item.quantity}</strong>
+                        <button
+                          type="button"
+                          className="cart-remove-button"
+                          aria-label={`Remove ${item.name} from cart`}
+                          disabled={cartItemBusy === item.id}
+                          onClick={() => void setCartItemQuantity(item, 0)}
+                        >
+                          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h12M8 6V4h4v2m2 0-.6 10H6.6L6 6m2.5 3v4m3-4v4" /></svg>
+                        </button>
+                      </div>
+                    </li>
                   ))}
                 </ul>
-                <div className="cart-total"><span>Subtotal</span><strong>₹{cart.totalAmount}</strong></div>
-                {cart.totalAmount > profile.budget && <p className="budget-hint">Above your default budget of ₹{profile.budget}</p>}
+                <div className="cart-total"><span>Subtotal</span><strong className={cart.totalAmount > profile.budget ? "cart-over-budget" : undefined}>₹{cart.totalAmount}</strong></div>
+                {cart.totalAmount > profile.budget && <p className="budget-hint cart-budget-warning">Above your default budget of ₹{profile.budget}</p>}
                 {shoppingError && <p className="page-error" role="alert">{shoppingError}</p>}
                 <button className="primary-button full-width drawer-checkout-button" disabled={checkoutBusy} onClick={() => void openOrderReview()}>{checkoutBusy ? "Preparing review…" : "Review order"}</button>
               </>
-            ) : <div className="empty-cart"><span>＋</span><p>Your cart is waiting for something delicious.</p><button className="secondary-button" onClick={() => { setCartOpen(false); setView("home"); }}>Explore the menu</button></div>}
+            ) : (
+              <div className="empty-cart">
+                <CityEmptyState
+                  pack={cityPack}
+                  title="Your cart is waiting"
+                  description="Find something delicious to get started."
+                />
+                <button className="secondary-button" onClick={() => { setCartOpen(false); setView("home"); }}>Explore the menu</button>
+              </div>
+            )}
           </aside>
-        </div>
-      )}
-
-      {selectedMenu && (
-        <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedMenu(null); }}>
-          <section className="menu-dialog" role="dialog" aria-modal="true" aria-labelledby="menu-title">
-            <div className="drawer-heading"><div><p className="eyebrow">{selectedMenu.restaurant.cuisine} · {selectedMenu.restaurant.city}</p><h2 id="menu-title">{selectedMenu.restaurant.name}</h2><p className="restaurant-meta">★ {selectedMenu.restaurant.rating.toFixed(1)} · {selectedMenu.restaurant.isOpen ? "Open now" : "Closed"}</p></div><button className="icon-button" onClick={() => setSelectedMenu(null)} aria-label="Close menu">×</button></div>
-            {menuBusy ? <p className="feed-message">Loading menu…</p> : selectedMenu.dishes.length ? (
-              <ul className="menu-items">
-                {selectedMenu.dishes.map((dish) => (
-                  <li key={dish.id}>
-                    <div><strong>{dish.name}</strong><small>{dish.vegType} · {dish.prepMinutes} min prep · ★ {dish.rating.toFixed(1)}</small>{dish.allergens.length > 0 && <small>Contains: {dish.allergens.join(", ")}</small>}</div>
-                    <div className="menu-item-action"><b>₹{dish.price}</b>{dish.price > profile.budget && <span className="budget-hint">Above budget</span>}<button className="add-dish-button" disabled={shoppingBusy === dish.id || !selectedMenu.restaurant.isOpen} onClick={() => void addDishToCart(dish.id, dish.name)}>{shoppingBusy === dish.id ? "Adding…" : "Add"}</button></div>
-                  </li>
-                ))}
-              </ul>
-            ) : <p className="feed-message">No dishes are currently available for your profile.</p>}
-            {shoppingError && <p className="page-error" role="alert">{shoppingError}</p>}
-          </section>
         </div>
       )}
 
@@ -1328,7 +2149,9 @@ export default function GenieApp() {
             onPointerUp={() => { dragOffsetRef.current = null; }}
             onPointerCancel={() => { dragOffsetRef.current = null; }}
           >
-            <div className="widget-brand"><span className="genie-orb">✦</span><div><strong>Genie</strong><small>Your Twiggy food assistant</small></div><span className="widget-live-dot" /></div>
+            <button className={`widget-brand widget-brand-trigger${historyOpen ? " history-open" : ""}`} onClick={() => setHistoryOpen((open) => !open)} aria-label={historyOpen ? "Close conversation history" : "Open conversation history"} aria-expanded={historyOpen}>
+              <span className="genie-orb"><span className="genie-logo-spark" aria-hidden="true">✦</span><svg className="genie-logo-sidebar" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.25" y="2.5" width="15.5" height="15" rx="3" /><path d="M7.2 2.8v14.4M4.7 6h.1M4.7 9h.1" /></svg></span><span className="widget-brand-copy"><strong>Genie</strong><small>Your Twiggy food assistant</small></span><span className="widget-live-dot" />
+            </button>
             <div className="widget-controls">
               <button className="icon-button" onClick={() => setChatMinimized(true)} aria-label="Minimize Genie">−</button>
               <button className="icon-button" onClick={() => setChatMaximized((current) => !current)} aria-label={chatMaximized ? "Restore Genie window" : "Maximize Genie"}>{chatMaximized ? "↙" : "□"}</button>
@@ -1352,32 +2175,121 @@ export default function GenieApp() {
               {messages.map((message, index) => (
                 <div className={`message-row ${message.role}`} key={`${index}-${message.role}`}>
                   {message.role === "assistant" && <span className="message-avatar">✦</span>}
-                  <div className="message-bubble">{message.content}</div>
+                  <div className="message-bubble">
+                    {visibleChatContent(message)}
+                    {message.suggestions && message.suggestions.length > 0 && (
+                      <div className="chat-dish-suggestions">
+                        {message.suggestions.map((dish) => (
+                          <button type="button" className="chat-dish-suggestion" key={dish.id} onClick={() => askSuggestionQuantity(dish)}>
+                            <span><strong>{dish.name}</strong><small>{dish.restaurantName} · ₹{dish.price} · ~{dish.etaMinutes} min</small></span>
+                            <b aria-hidden="true">→</b>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {message.quantityPrompt && (
+                      <div className="chat-quantity-picker">
+                        {message.quantitySelected ? (
+                          <small>Quantity selected: {message.quantitySelected}</small>
+                        ) : (
+                          <>
+                            <div className="chat-quantity-counter">
+                              <button type="button" aria-label="Decrease quantity" disabled={shoppingBusy === message.quantityPrompt.id || (suggestionQuantities[message.quantityPrompt.id] ?? 0) === 0} onClick={() => adjustSuggestionQuantity(message.quantityPrompt!.id, -1)}>−</button>
+                              <strong aria-live="polite">{suggestionQuantities[message.quantityPrompt.id] ?? 0}</strong>
+                              <button type="button" aria-label="Increase quantity" disabled={shoppingBusy === message.quantityPrompt.id} onClick={() => adjustSuggestionQuantity(message.quantityPrompt!.id, 1)}>＋</button>
+                            </div>
+                            <button type="button" className="primary-button" disabled={shoppingBusy === message.quantityPrompt.id || (suggestionQuantities[message.quantityPrompt.id] ?? 0) < 1} onClick={() => void addSuggestedDish(message.quantityPrompt!, suggestionQuantities[message.quantityPrompt!.id] ?? 0)}>
+                              {shoppingBusy === message.quantityPrompt.id ? "Adding…" : (suggestionQuantities[message.quantityPrompt.id] ?? 0) < 1 ? "Choose a quantity" : `Add ${suggestionQuantities[message.quantityPrompt.id]} to cart`}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                    {message.cartSwitchPrompt && (
+                      <div className="chat-cart-switch">
+                        <p>Switching will replace the current cart from <strong>{cart?.restaurantName ?? "another restaurant"}</strong>.</p>
+                        <div>
+                          <button
+                            type="button"
+                            className="primary-button"
+                            disabled={shoppingBusy === message.cartSwitchPrompt.dish.id}
+                            onClick={() => void addSuggestedDish(
+                              message.cartSwitchPrompt!.dish,
+                              message.cartSwitchPrompt!.quantity,
+                              message.cartSwitchPrompt!.currentRestaurantId,
+                            )}
+                          >
+                            Switch cart
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => setMessages((current) => current.map((item) => item === message
+                              ? { ...item, cartSwitchPrompt: null, content: "I kept your current cart unchanged." }
+                              : item))}
+                          >
+                            Keep current cart
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               ))}
+              {preview && view === "home" && (
+                <div className="message-row assistant">
+                  <span className="message-avatar">✦</span>
+                  <div className="message-bubble chat-order-preview">
+                    <strong>Order Preview</strong>
+                    <p>Confirm delivery to {preview.deliveryLocation.address || preview.deliveryLocation.city} in Order Review before payment.</p>
+                    <small>{preview.restaurantName} · ~{preview.etaMinutes} min</small>
+                    <ul>
+                      {preview.items.map((item) => (
+                        <li key={item.id}><span>{item.quantity} × {item.name}</span><span>₹{item.price * item.quantity}</span></li>
+                      ))}
+                    </ul>
+                    <div className="chat-order-preview-total"><span>Total</span><strong>₹{preview.totalAmount}</strong></div>
+                    <div className="chat-order-preview-actions">
+                      <button type="button" className="primary-button" onClick={() => void openOrderReview()}>
+                        Review and confirm
+                      </button>
+                      <button type="button" className="secondary-button" disabled={checkoutBusy} onClick={() => void cancelOrderPreview()}>
+                        Cancel order
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
               {chatBusy && <div className="thinking"><span /><span /><span /> Genie is thinking</div>}
               <div ref={chatEndRef} />
             </div>
 
-            <section className="activity-panel">
-              <div className="activity-heading"><strong>Live activity</strong><span>{chatBusy ? "WORKING" : "RECENT"}</span></div>
-              {activity.length ? activity.slice(-7).map((item) => (
-                <div className={`activity-row activity-${item.status}`} key={item.id}>
-                  <span className="activity-indicator" />
-                  <div><strong>{item.name}</strong>{item.detail && <details><summary>Details</summary><pre>{item.detail}</pre></details>}</div>
-                </div>
-              )) : <p className="activity-empty">Genie’s actions and cart updates will appear here.</p>}
-              {trace.length > 0 && (
-                <details className="tool-trace">
-                  <summary>Technical tool details <span>{trace.length}</span></summary>
-                  {trace.map((item, index) => (
-                    <div className="trace-item" key={`${item.name}-${index}`}>
-                      <div className="trace-name"><span className={item.isError ? "trace-dot error" : "trace-dot"} />{item.name.replaceAll("_", " ")}</div>
-                      {item.arguments !== undefined && <pre>{JSON.stringify(item.arguments, null, 2)}</pre>}
-                      {item.result !== undefined && <pre className={item.isError ? "error-text" : ""}>{JSON.stringify(item.result, null, 2)}</pre>}
+            <section className="activity-disclosure">
+              <button className="activity-toggle" aria-expanded={activityExpanded} onClick={() => setActivityExpanded((expanded) => !expanded)}>
+                <span><strong>Live activity</strong><small>{chatBusy ? "Genie is working" : activity.at(-1)?.name ?? "Recent actions"}</small></span>
+                <span className="activity-toggle-state">{chatBusy ? "WORKING" : "DETAILS"} <b aria-hidden="true">{activityExpanded ? "⌃" : "⌄"}</b></span>
+              </button>
+              {activityExpanded && (
+                <div className="activity-content">
+                  {activity.length ? activity.slice(-7).map((item) => (
+                    <div className={`activity-row activity-${item.status}`} key={item.id}>
+                      <span className="activity-indicator" />
+                      <div><strong>{item.name}</strong>{item.detail && <details><summary>Details</summary><pre>{item.detail}</pre></details>}</div>
                     </div>
-                  ))}
-                </details>
+                  )) : <p className="activity-empty">Genie’s actions and cart updates will appear here.</p>}
+                  {trace.length > 0 && (
+                    <details className="tool-trace">
+                      <summary>Technical tool details <span>{trace.length}</span></summary>
+                      {trace.map((item, index) => (
+                        <div className="trace-item" key={`${item.name}-${index}`}>
+                          <div className="trace-name"><span className={item.isError ? "trace-dot error" : "trace-dot"} />{item.name.replaceAll("_", " ")}</div>
+                          {item.arguments !== undefined && <pre>{JSON.stringify(item.arguments, null, 2)}</pre>}
+                          {item.result !== undefined && <pre className={item.isError ? "error-text" : ""}>{JSON.stringify(item.result, null, 2)}</pre>}
+                        </div>
+                      ))}
+                    </details>
+                  )}
+                </div>
               )}
             </section>
 
@@ -1385,11 +2297,30 @@ export default function GenieApp() {
             {preview && (
               <div className="widget-preview">
                 <div><span>ORDER PREVIEW</span><strong>₹{preview.totalAmount}</strong></div>
+                <p>Delivery · {preview.deliveryLocation.address || preview.deliveryLocation.city}</p>
                 <p>{preview.restaurantName} · about {preview.etaMinutes} min</p>
-                <button className="primary-button full-width" onClick={() => void openOrderReview()}>Review order</button>
+                <div className="widget-preview-actions">
+                  <button className="primary-button" onClick={() => setCartOpen(true)}>Proceed to cart</button>
+                  <button className="secondary-button" disabled={checkoutBusy} onClick={() => void cancelOrderPreview()}>Cancel</button>
+                </div>
               </div>
             )}
           </div>
+          {historyOpen && (
+            <aside className="chat-history-panel" aria-label="Conversation history">
+              <div className="chat-history-heading"><strong>Chats</strong></div>
+              <button type="button" className="new-chat-button" onClick={startNewConversation}>＋ New chat</button>
+              {historyBusy ? <p className="chat-history-empty">Loading conversations…</p> : historyError ? <p className="chat-history-error" role="alert">{historyError}</p> : chatSessions.length ? (
+                <div className="chat-history-list">
+                  {chatSessions.map((session) => (
+                    <button type="button" key={session.id} className={sessionId === session.id ? "active" : ""} onClick={() => void openConversation(session.id)}>
+                      <span>{session.title}</span><small>{new Date(session.updatedAt).toLocaleDateString()}</small>
+                    </button>
+                  ))}
+                </div>
+              ) : <p className="chat-history-empty">Your conversations will appear here.</p>}
+            </aside>
+          )}
           <form className="composer widget-composer" onSubmit={(event) => void sendMessage(event)}>
             <textarea
               value={draft}

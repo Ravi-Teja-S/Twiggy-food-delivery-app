@@ -1,4 +1,4 @@
-import { getChatHistory, runGenieTurn, type GenieEvent } from "@/lib/agent";
+import { getChatHistory, getChatSessions, runGenieTurn, type GenieEvent } from "@/lib/agent";
 import { withUser } from "@/lib/api-handler";
 import { HttpError, readJson } from "@/lib/http";
 import { z } from "zod";
@@ -47,6 +47,9 @@ export const POST = withUser(async (request, user) => {
 
 export const GET = withUser(async (request, user) => {
   const sessionId = new URL(request.url).searchParams.get("sessionId");
+  if (!sessionId) {
+    return Response.json({ sessions: await getChatSessions(user) });
+  }
   const parsed = z.string().uuid().safeParse(sessionId);
   if (!parsed.success) {
     throw new HttpError(400, "A valid sessionId query parameter is required.");

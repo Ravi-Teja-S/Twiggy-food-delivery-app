@@ -1,8 +1,11 @@
+import { query } from "@/lib/db";
 import type { Restaurant, UserProfile } from "@/lib/types";
+import { canonicalCity } from "@/lib/cities";
 
 export type TravelEstimate = {
   minutes: number;
-  source: "openrouteservice" | "haversine";
+  path?: { lat: number; lng: number }[];
+  source: "google_routes" | "haversine";
 };
 
 const successfulRouteCacheMs = 5 * 60_000;
@@ -27,7 +30,8 @@ export function getUserCoordinates(
     return [profile.latitude, profile.longitude];
   }
 
-  const cityCenter = cityCenters[profile.city];
+  const city = canonicalCity(profile.city);
+  const cityCenter = city ? cityCenters[city] : undefined;
   if (!cityCenter) {
     throw new Error(`No delivery location is configured for city "${profile.city}".`);
   }
@@ -52,37 +56,30 @@ export function haversineMinutes(
   return Math.ceil((distanceKm / 20) * 60);
 }
 
+export async function reserveMapRequest(): Promise<boolean> {
+  const allowance = Number(process.env.GOOGLE_ROUTES_FREE_REQUESTS);
+  if (!Number.isSafeInteger(allowance) || allowance < 2) return false;
+  const limit = Math.floor(allowance * 0.8);
+  // Reserve before sending, including failed calls. Concurrent instances share the cap.
+  const result = await query(
+    `INSERT INTO google_routes_usage (billing_month, requests)
+     VALUES (date_trunc('month', now() AT TIME ZONE 'America/Los_Angeles')::date, 1)
+     ON CONFLICT (billing_month) DO UPDATE
+       SET requests = google_routes_usage.requests + 1
+       WHERE google_routes_usage.requests < $1
+     RETURNING requests`,
+    [limit],
+  );
+  return result.rowCount === 1;
+}
+
 function routeDurationSeconds(payload: unknown): number | undefined {
-  if (typeof payload !== "object" || payload === null) {
-    return undefined;
-  }
-
-  let summary: unknown;
-  if ("routes" in payload && Array.isArray(payload.routes)) {
-    const firstRoute = payload.routes[0];
-    if (typeof firstRoute === "object" && firstRoute !== null && "summary" in firstRoute) {
-      summary = firstRoute.summary;
-    }
-  } else if ("features" in payload && Array.isArray(payload.features)) {
-    const firstFeature = payload.features[0];
-    if (typeof firstFeature === "object" && firstFeature !== null && "properties" in firstFeature) {
-      const properties = firstFeature.properties;
-      if (typeof properties === "object" && properties !== null && "summary" in properties) {
-        summary = properties.summary;
-      }
-    }
-  }
-
-  if (
-    typeof summary === "object" &&
-    summary !== null &&
-    "duration" in summary &&
-    typeof summary.duration === "number" &&
-    Number.isFinite(summary.duration)
-  ) {
-    return summary.duration;
-  }
-  return undefined;
+  if (!payload || typeof payload !== "object" || !("routes" in payload) ||
+      !Array.isArray(payload.routes)) return undefined;
+  const duration: unknown = payload.routes[0]?.duration;
+  if (typeof duration !== "string" || !/^\d+(?:\.\d{1,9})?s$/.test(duration)) return undefined;
+  const seconds = Number(duration.slice(0, -1));
+  return Number.isFinite(seconds) ? seconds : undefined;
 }
 
 function routeCacheKey(
@@ -97,23 +94,30 @@ function routeCacheKey(
   ].map((coordinate) => coordinate.toFixed(5)).join(":");
 }
 
-export async function estimateTravelMinutes(
+export function localTravelEstimate(
   restaurant: Pick<Restaurant, "latitude" | "longitude">,
   profile: Pick<UserProfile, "city" | "latitude" | "longitude">,
-): Promise<TravelEstimate> {
+): TravelEstimate {
   const [userLatitude, userLongitude] = getUserCoordinates(profile);
   const fallbackMinutes = haversineMinutes(
     [restaurant.latitude, restaurant.longitude],
     [userLatitude, userLongitude],
   );
-  const apiKey = process.env.ORS_API_KEY;
-  if (!apiKey) {
-    return { minutes: fallbackMinutes, source: "haversine" };
-  }
-  if (Date.now() < routingUnavailableUntil) {
-    return { minutes: fallbackMinutes, source: "haversine" };
-  }
+  return { minutes: fallbackMinutes, source: "haversine" };
+}
 
+export async function estimateTravelMinutes(
+  restaurant: Pick<Restaurant, "latitude" | "longitude">,
+  profile: Pick<UserProfile, "city" | "latitude" | "longitude">,
+): Promise<TravelEstimate> {
+  const fallback = localTravelEstimate(restaurant, profile);
+  const apiKey = process.env.GOOGLE_ROUTES_API_KEY?.trim();
+  const allowance = Number(process.env.GOOGLE_ROUTES_FREE_REQUESTS);
+  const limit = Math.floor(allowance * 0.8);
+  if (!apiKey || !Number.isSafeInteger(allowance) || limit < 1 ||
+      Date.now() < routingUnavailableUntil) return fallback;
+
+  const [userLatitude, userLongitude] = getUserCoordinates(profile);
   const cacheKey = routeCacheKey(restaurant, [userLatitude, userLongitude]);
   const cached = routeCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
@@ -126,46 +130,64 @@ export async function estimateTravelMinutes(
 
   const request = (async (): Promise<TravelEstimate> => {
     try {
-      const baseUrl = process.env.ORS_API_BASE_URL ?? "https://api.heigit.org/openrouteservice";
-      const base = new URL(baseUrl.replace(/\/+$/, ""));
-      if (base.hostname === "api.heigit.org" && (base.pathname === "" || base.pathname === "/")) {
-        base.pathname = "/openrouteservice";
+      if (!(await reserveMapRequest())) {
+        routingUnavailableUntil = Date.now() + failedRouteCacheMs;
+        return fallback;
       }
-      const endpoint = new URL(`${base.toString().replace(/\/+$/, "")}/v2/directions/driving-car`);
-      endpoint.searchParams.set("api_key", apiKey);
-      endpoint.searchParams.set("start", `${restaurant.longitude},${restaurant.latitude}`);
-      endpoint.searchParams.set("end", `${userLongitude},${userLatitude}`);
-      const response = await fetch(endpoint, {
-        method: "GET",
+      const { latitude, longitude } = restaurant;
+      const response = await fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Goog-Api-Key": apiKey,
+          "X-Goog-FieldMask": "routes.duration,routes.polyline.geoJsonLinestring",
+        },
+        body: JSON.stringify({
+          origin: { location: { latLng: { latitude, longitude } } },
+          destination: { location: { latLng: { latitude: userLatitude, longitude: userLongitude } } },
+          travelMode: "DRIVE",
+          polylineEncoding: "GEO_JSON_LINESTRING",
+          routingPreference: "TRAFFIC_AWARE",
+        }),
+        redirect: "error",
+        cache: "no-store",
         signal: AbortSignal.timeout(4_000),
       });
 
       if (!response.ok) {
         routingUnavailableUntil = Date.now() + failedRouteCacheMs;
-        console.warn("OpenRouteService request failed; using Haversine fallback.", {
+        console.warn("Google Routes request failed; using Haversine fallback.", {
           status: response.status,
         });
-        return { minutes: fallbackMinutes, source: "haversine" };
+        return fallback;
       }
 
       const payload: unknown = await response.json();
       const durationSeconds = routeDurationSeconds(payload);
       if (durationSeconds === undefined) {
         routingUnavailableUntil = Date.now() + failedRouteCacheMs;
-        console.warn("OpenRouteService returned no usable duration; using Haversine fallback.");
-        return { minutes: fallbackMinutes, source: "haversine" };
+        console.warn("Google Routes returned no usable duration; using Haversine fallback.");
+        return fallback;
       }
 
+      const coordinates: unknown = (payload as {
+        routes?: { polyline?: { geoJsonLinestring?: { coordinates?: unknown } } }[];
+      }).routes?.[0]?.polyline?.geoJsonLinestring?.coordinates;
+      const path = Array.isArray(coordinates) && coordinates.length >= 2 &&
+        coordinates.every((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1])
+          && Math.abs(p[0]) <= 180 && Math.abs(p[1]) <= 90)
+        ? coordinates.map(([lng, lat]) => ({ lat, lng })) : undefined;
       return {
+        ...(path ? { path } : {}),
         minutes: Math.ceil(durationSeconds / 60),
-        source: "openrouteservice",
+        source: "google_routes",
       };
     } catch (error) {
       routingUnavailableUntil = Date.now() + failedRouteCacheMs;
-      console.warn("OpenRouteService request errored; using Haversine fallback.", {
+      console.warn("Google Routes request errored; using Haversine fallback.", {
         errorType: error instanceof Error ? error.name : "UnknownError",
       });
-      return { minutes: fallbackMinutes, source: "haversine" };
+      return fallback;
     }
   })();
   inFlightRoutes.set(cacheKey, request);
@@ -174,7 +196,7 @@ export async function estimateTravelMinutes(
     routeCache.set(cacheKey, {
       estimate,
       expiresAt: Date.now() +
-        (estimate.source === "openrouteservice" ? successfulRouteCacheMs : failedRouteCacheMs),
+        (estimate.source === "google_routes" ? successfulRouteCacheMs : failedRouteCacheMs),
     });
     if (routeCache.size > 1_000) {
       const oldestKey = routeCache.keys().next().value;

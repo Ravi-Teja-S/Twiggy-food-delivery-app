@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
-import { estimateTravelMinutes, getUserCoordinates, haversineMinutes } from "@/lib/delivery";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getUserCoordinates, haversineMinutes } from "@/lib/delivery";
 
 describe("delivery ETA location math", () => {
   it("returns zero straight-line travel time for identical coordinates", () => {
@@ -15,68 +15,76 @@ describe("delivery ETA location math", () => {
     expect(getUserCoordinates({ city: "Pune", latitude: 18.5, longitude: 73.8 })).toEqual([18.5, 73.8]);
     expect(() => getUserCoordinates({ city: "Unknown" })).toThrow(/No delivery location/);
   });
+});
 
-  it("deduplicates concurrent routed ETA requests and caches successful results", async () => {
-    vi.stubEnv("ORS_API_KEY", "unit-test-key");
-    vi.stubEnv("ORS_API_BASE_URL", "https://api.heigit.org");
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(
-        JSON.stringify({ features: [{ properties: { summary: { duration: 125 } } }] }),
-        { status: 200 },
-      ),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-    try {
-      const restaurant = { latitude: 12.12345, longitude: 77.12345 };
-      const profile = { city: "Bengaluru" };
-      const estimates = await Promise.all([
-        estimateTravelMinutes(restaurant, profile),
-        estimateTravelMinutes(restaurant, profile),
-      ]);
+const reserve = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/db", () => ({ query: reserve }));
 
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(estimates).toEqual([
-        { minutes: 3, source: "openrouteservice" },
-        { minutes: 3, source: "openrouteservice" },
-      ]);
-      const requestUrl = new URL(String(fetchMock.mock.calls[0]?.[0]));
-      expect(requestUrl.origin).toBe("https://api.heigit.org");
-      expect(requestUrl.pathname).toBe("/openrouteservice/v2/directions/driving-car");
-      expect(requestUrl.searchParams.get("api_key")).toBe("unit-test-key");
-      expect(requestUrl.searchParams.get("start")).toBe("77.12345,12.12345");
-      expect(requestUrl.searchParams.get("end")).toBe("77.5946,12.9716");
-      expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: "GET" });
-    } finally {
-      vi.unstubAllEnvs();
-      vi.unstubAllGlobals();
-    }
+describe("Google Routes", () => {
+  const restaurant = { latitude: 12.12345, longitude: 77.12345 };
+  const profile = { city: "Bengaluru" };
+  const fetchMock = vi.fn();
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.stubEnv("GOOGLE_ROUTES_API_KEY", "unit-test-key");
+    vi.stubEnv("GOOGLE_ROUTES_FREE_REQUESTS", "100");
+    reserve.mockReset().mockResolvedValue({ rowCount: 1 });
+    vi.stubGlobal("fetch", fetchMock.mockReset());
   });
 
-  it("caches a Haversine fallback and cools down after a routing error", async () => {
-    vi.stubEnv("ORS_API_KEY", "unit-test-key");
-    vi.stubEnv("ORS_API_BASE_URL", "https://api.heigit.org/openrouteservice");
-    const fetchMock = vi.fn().mockResolvedValue(new Response("", { status: 429 }));
-    vi.stubGlobal("fetch", fetchMock);
-    try {
-      const restaurant = { latitude: 13.12345, longitude: 77.12345 };
-      const profile = { city: "Bengaluru" };
-      const expectedMinutes = haversineMinutes(
-        [restaurant.latitude, restaurant.longitude],
-        [12.9716, 77.5946],
-      );
-
-      await expect(estimateTravelMinutes(restaurant, profile)).resolves.toEqual({
-        minutes: expectedMinutes,
-        source: "haversine",
-      });
-      await expect(estimateTravelMinutes(restaurant, profile)).resolves.toEqual({
-        minutes: expectedMinutes,
-        source: "haversine",
-      });
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.unstubAllEnvs();
-      vi.unstubAllGlobals();
-    }
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
+
+  it("deduplicates concurrent traffic-aware requests and rounds up fractional seconds", async () => {
+    const { estimateTravelMinutes: estimate } = await import("./delivery");
+    fetchMock.mockResolvedValue(Response.json({ routes: [{ duration: "120.5s", polyline: { geoJsonLinestring: { coordinates: [[77, 12], [78, 13]] } } }] }));
+    const run = () => estimate(restaurant, profile);
+    const expected = { minutes: 3, source: "google_routes", path: [{ lat: 12, lng: 77 }, { lat: 13, lng: 78 }] };
+    expect(await Promise.all([run(), run()])).toEqual([expected, expected]);
+    expect(await run()).toEqual(expected);
+    expect(reserve).toHaveBeenCalledTimes(1);
+    expect(reserve).toHaveBeenCalledWith(expect.stringContaining("ON CONFLICT"), [80]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("https://routes.googleapis.com/directions/v2:computeRoutes");
+    expect(init).toMatchObject({
+      method: "POST",
+      headers: { "X-Goog-Api-Key": "unit-test-key", "X-Goog-FieldMask": "routes.duration,routes.polyline.geoJsonLinestring" },
+    });
+    expect(JSON.parse(init.body)).toEqual({
+      origin: { location: { latLng: restaurant } },
+      destination: { location: { latLng: { latitude: 12.9716, longitude: 77.5946 } } },
+      travelMode: "DRIVE",
+      polylineEncoding: "GEO_JSON_LINESTRING",
+      routingPreference: "TRAFFIC_AWARE",
+    });
+  });
+
+  it.each(["no key", "unknown allowance", "exhausted", "database offline"])(
+    "skips Google if %s", async (reason) => {
+      const { estimateTravelMinutes: estimate } = await import("./delivery");
+      if (reason === "no key") vi.stubEnv("GOOGLE_ROUTES_API_KEY", "");
+      if (reason === "unknown allowance") vi.stubEnv("GOOGLE_ROUTES_FREE_REQUESTS", "");
+      if (reason === "exhausted") reserve.mockResolvedValue({ rowCount: 0 });
+      if (reason === "database offline") reserve.mockRejectedValue(new Error("offline"));
+      expect((await estimate(restaurant, profile)).source).toBe("haversine");
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([new Response("", { status: 429 }), Response.json({ routes: [{ duration: "-5s" }] })])(
+    "falls back and cools down on unusable responses", async (response) => {
+      const { estimateTravelMinutes: estimate } = await import("./delivery");
+      fetchMock.mockResolvedValue(response);
+      expect(await estimate(restaurant, profile)).toEqual({
+        minutes: haversineMinutes([12.12345, 77.12345], [12.9716, 77.5946]),
+        source: "haversine",
+      });
+      await estimate({ ...restaurant, latitude: 13 }, profile);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
 });
