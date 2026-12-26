@@ -554,7 +554,7 @@ async function readSarvamStream(
       stream: true,
       stream_options: { include_usage: true },
       max_tokens: 1200,
-      ...(model === "sarvam-105b-conversations" ? {} : { reasoning_effort: "low" }),
+      ...(model === "sarvam-105b-conversations" ? {} : { reasoning_effort: "medium" }),
     }),
     signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
   });
