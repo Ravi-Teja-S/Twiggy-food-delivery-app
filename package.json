@@ -14,7 +14,8 @@
     "db:seed": "tsx scripts/seed.ts",
     "db:setup": "npm run db:migrate && npm run db:seed",
     "eval": "tsx scripts/eval.ts",
-    "test:competition": "tsx scripts/competition.ts"
+    "test:competition": "tsx scripts/competition.ts",
+    "test:sessions": "tsx scripts/sessions.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.3",
@@ -33,6 +34,7 @@
     "@types/react-dom": "^19.3.0",
     "eslint": "^9.39.5",
     "eslint-config-next": "^16.5.3",
+    "playwright-core": "^1.66.1",
     "tsx": "^4.23.16",
     "typescript": "^6.0.3",
     "vitest": "^5.1.2"

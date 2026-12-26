@@ -36,6 +36,15 @@ export async function createWebSession(userId: string): Promise<string> {
   return credential;
 }
 
+export async function revokeSession(ownerId: string, sessionId: string): Promise<boolean> {
+  const result = await query(
+    `UPDATE auth_sessions SET revoked_at = now()
+     WHERE user_id = $1 AND id = $2 AND revoked_at IS NULL`,
+    [ownerId, sessionId],
+  );
+  return result.rowCount === 1;
+}
+
 export async function revokeWebSession(request: Request): Promise<void> {
   const credential = cookieValue(request, WEB_COOKIE_NAME);
   if (!credential) return;

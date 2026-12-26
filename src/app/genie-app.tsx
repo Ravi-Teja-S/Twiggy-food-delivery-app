@@ -325,6 +325,35 @@ function watchAppearance(refresh: () => void) {
 }
 
 export default function GenieApp() {
+  const [logout, setLogout] = useState<"idle" | "pending" | "failed">("idle");
+
+  async function signOut() {
+    setLogout("pending");
+    window.localStorage.removeItem("twiggy-session");
+    try {
+      const response = await fetch("/api/auth/logout", { method: "POST", keepalive: true });
+      setLogout(response.ok ? "idle" : "failed");
+    } catch {
+      setLogout("failed");
+    }
+  }
+
+  // Unmount the entire diner tree so late responses cannot populate a new login.
+  if (logout === "idle") return <DinerSession onSignOut={signOut} />;
+  return (
+    <main className="auth-page">
+      {logout === "pending" ? <p role="status">Signing out…</p> : (
+        <div role="alert">
+          <p>We couldn’t confirm sign-out. Your session may still be active.</p>
+          <button onClick={signOut}>Retry sign out</button>
+        </div>
+      )}
+    </main>
+  );
+}
+
+function DinerSession({ onSignOut }: { onSignOut: () => void }) {
+  const [requests] = useState(() => new AbortController());
   const deviceDark = useSyncExternalStore(watchAppearance, () => window.matchMedia(darkQuery).matches, () => false);
   const [authenticated, setAuthenticated] = useState(false);
   const [sessionChecked, setSessionChecked] = useState(false);
@@ -505,10 +534,10 @@ export default function GenieApp() {
       if (init.body) {
         headers.set("Content-Type", "application/json");
       }
-      const response = await fetch(url, { ...init, headers });
+      const response = await fetch(url, { ...init, headers, signal: requests.signal });
       return responseJson<T>(response);
     },
-    [],
+    [requests],
   );
 
   const cartRequestRef = useRef(0);
@@ -762,42 +791,9 @@ export default function GenieApp() {
   }
 
   function signOut() {
-    discoveryRequestRef.current += 1;
-    void fetch("/api/auth/logout", { method: "POST" });
-    window.localStorage.removeItem("twiggy-session");
-    setAuthenticated(false);
-    setSessionChecked(true);
-    setProfile(null);
-    setSessionId("");
-    setMessages([]);
-    setTrace([]);
-    setActivity([]);
-    setPreview(null);
-    setCart(null);
-    setOrders([]);
-    setAccountOpen(false);
-    setTrackingId(null);
-    setConfirmedLocation(null);
-    setEditingDelivery(false);
-    setNotifications([]);
-    setToastNotification(null);
-    setNotificationsOpen(false);
-    orderStatusesRef.current.clear();
-    ordersInitializedRef.current = false;
-    setPaymentSummary(null);
-    setRestaurantDetails(null);
-    setRestaurantDishes([]);
-    setCartOpen(false);
-    setShoppingError("");
-    setView("home");
-    setMobileMenuOpen(false);
-    setRestaurants([]);
-    setFeedDishes([]);
-    setChatOpen(false);
-    setChatMinimized(false);
-    setChatMaximized(false);
+    requests.abort();
+    onSignOut();
   }
-
   function openConversation(id: string) {
     setHistoryError("");
     setMessages([]);
@@ -1218,6 +1214,7 @@ export default function GenieApp() {
     };
     try {
       const response = await fetch("/api/chat", {
+        signal: requests.signal,
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -1341,6 +1338,7 @@ export default function GenieApp() {
 
       while (true) {
         const { done, value } = await reader.read();
+        if (requests.signal.aborted) return;
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const blocks = buffer.split(/\r?\n\r?\n/);
