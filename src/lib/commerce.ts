@@ -501,6 +501,8 @@ export type DishDiscoveryInput = {
   city?: string | undefined;
   cuisines: string[];
   query?: string | undefined;
+  equivalentNames?: string[] | undefined;
+  similarDishes?: string[] | undefined;
   vegetarian?: boolean | undefined;
   maxPrice?: number | undefined;
   minRating?: number | undefined;
@@ -527,7 +529,22 @@ function decodeDishDiscoveryCursor(cursor: string | undefined): number | undefin
 
 function normalizeDiscoveryText(value: string): string {
   return value.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
-    .replace(/biriyani/g, "biryani").replace(/parantha/g, "paratha").replace(/[^a-z0-9]+/g, " ").trim();
+    .replace(/biriyani|biryanis/g, "biryani").replace(/parantha/g, "paratha").replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+// The model proposes names, never IDs. Match them only against filtered menu rows.
+export function createDishMatcher(input: Pick<DishDiscoveryInput, "query" | "equivalentNames" | "similarDishes">) {
+  const terms = (name: string) => normalizeDiscoveryText(name).split(/\s+/).filter(Boolean);
+  const equivalents = [input.query ?? "", ...(input.equivalentNames ?? [])].map(terms);
+  const alternatives = (input.similarDishes ?? []).map(terms);
+  return (name: string) => {
+    if (!input.query) return { exactMatch: false, preference: 0 };
+    const words = new Set(terms(name));
+    const matches = (tokens: string[]) => tokens.length > 0 && tokens.every(token => words.has(token));
+    if (equivalents.some(matches)) return { exactMatch: true, preference: 0 };
+    const index = alternatives.findIndex(matches);
+    return { exactMatch: false, preference: index < 0 ? -1 : index + 1 };
+  };
 }
 
 /** Search relevant open restaurant menus and return catalog matches with their server-calculated orderability. */
@@ -551,6 +568,8 @@ export async function searchDishes(profile: AuthenticatedUser, rawInput: DishDis
     city: input.city ?? profile.city,
     cuisines,
     ...(input.query ? { query: input.query } : {}),
+    ...(input.equivalentNames ? { equivalentNames: input.equivalentNames } : {}),
+    ...(input.similarDishes ? { similarDishes: input.similarDishes } : {}),
     ...(input.vegetarian === undefined ? {} : { vegetarian: input.vegetarian }),
     ...(input.maxPrice === undefined ? {} : { maxPrice: input.maxPrice }),
     ...(input.minRating === undefined ? {} : { minRating: input.minRating }),
@@ -570,7 +589,7 @@ export async function searchDishes(profile: AuthenticatedUser, rawInput: DishDis
     [relevantRestaurants.map((restaurant) => restaurant.id), input.maxPrice ?? null, input.vegetarian ?? null, input.spicy ?? null],
   );
   const restaurantById = new Map(relevantRestaurants.map((restaurant) => [restaurant.id, restaurant]));
-  const queryTerms = normalizeDiscoveryText(input.query ?? "").split(/\s+/).filter(Boolean);
+  const match = createDishMatcher(input);
   const availableDishes = result.rows.flatMap((row) => {
     const dish = mapDish(row);
     const restaurant = restaurantById.get(dish.restaurantId);
@@ -584,15 +603,16 @@ export async function searchDishes(profile: AuthenticatedUser, rawInput: DishDis
       cuisine: restaurant.cuisine,
       etaMinutes,
       orderability,
-      exactMatch: queryTerms.length > 0 && queryTerms.every((term) => normalizeDiscoveryText(dish.name).includes(term)),
+      match: match(dish.name),
     }];
   });
-  const exactDishes = availableDishes.filter((dish) => dish.exactMatch);
-  const dishes = (exactDishes.length > 0 ? exactDishes : availableDishes).sort((left, right) =>
-    Number(right.exactMatch) - Number(left.exactMatch) || right.rating - left.rating || left.etaMinutes - right.etaMinutes || left.name.localeCompare(right.name));
+  const exactDishes = availableDishes.filter((dish) => dish.match.exactMatch);
+  const candidates = exactDishes.length ? exactDishes : availableDishes.filter(d => d.match.preference >= 0);
+  const dishes = candidates.sort((left, right) =>
+    left.match.preference - right.match.preference || right.rating - left.rating || left.etaMinutes - right.etaMinutes || left.name.localeCompare(right.name));
 
   const offset = offsetFromCursor ?? 0;
-  const page = dishes.slice(offset, offset + 3);
+  const page = dishes.slice(offset, offset + 3).map(({ match, ...dish }) => ({ ...dish, exactMatch: match.exactMatch }));
   const nextOffset = offset + page.length;
   const hasMore = nextOffset < dishes.length;
   const nextCursor = hasMore ? String(nextOffset) : null;

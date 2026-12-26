@@ -25,7 +25,9 @@ const filters = {
 const dishFilters = {
   ...filters,
   cuisines: z.array(z.enum(catalogCuisineTypes)).min(1).max(8).optional().describe("Required for fresh searches. Infer likely categories for a dish, or send all eight for broad requests."),
-  query: z.string().trim().min(1).max(100).optional().describe("Dish name only. Omit for broad browsing. Put preferences in filters."),
+  equivalentNames: z.array(z.string().trim().min(1).max(80)).max(4).optional().describe("Other spellings or regional names for the SAME dish only. Keep all requested variants and ingredients."),
+  similarDishes: z.array(z.string().trim().min(1).max(80)).max(4).optional().describe("Closest distinct dish names in preference order. Only used when no name or equivalent matches. Prefer specific menu names. Never list a cuisine or generic ingredient."),
+  query: z.string().trim().min(1).max(100).optional().describe("Extract only the dish from any script or mixed-language request. Use its common Romanised menu spelling. Omit for broad browsing."),
 };
 const budgetLimit = z.number().int().min(0).optional().describe("Explicit cap on the entire resulting cart in INR.");
 const orderId = z.string().uuid().describe("Exact order UUID from order history or placement. Ask if ambiguous. Never use a cart or preview ID.");
@@ -122,6 +124,8 @@ export async function executeAgentTool(
         city: input.city ?? context?.city,
         cuisines,
         query: input.query ?? context?.query,
+        equivalentNames: input.equivalentNames ?? context?.equivalentNames,
+        similarDishes: input.similarDishes ?? context?.similarDishes,
         vegetarian: input.vegetarian ?? context?.vegetarian,
         maxPrice: input.maxPrice ?? context?.maxPrice,
         minRating: input.minRating ?? context?.minRating,
