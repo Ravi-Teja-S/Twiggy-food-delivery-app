@@ -1,26 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { queryMock, hashMock, credentialMock, digestMock, transactionMock, clientQueryMock } = vi.hoisted(() => ({
-  queryMock: vi.fn(),
+const { hashMock, transactionMock, clientQueryMock } = vi.hoisted(() => ({
   hashMock: vi.fn(),
-  credentialMock: vi.fn(),
-  digestMock: vi.fn(),
   transactionMock: vi.fn(),
   clientQueryMock: vi.fn(),
 }));
 
 vi.mock("bcryptjs", () => ({ default: { hash: hashMock } }));
-vi.mock("@/lib/auth", () => ({ createOpaqueCredential: credentialMock, credentialDigest: digestMock }));
 vi.mock("@/lib/db", () => ({ inTransaction: transactionMock }));
 
 import { POST } from "@/app/api/eval/token/route";
 
 describe("evaluation token endpoint", () => {
   beforeEach(() => {
-    queryMock.mockResolvedValue({ rows: [] });
     hashMock.mockResolvedValue("hashed-random-password");
-    credentialMock.mockReturnValue("test-bearer-token");
-    digestMock.mockReturnValue("credential-digest");
     clientQueryMock.mockResolvedValue({ rows: [] });
     transactionMock.mockImplementation((action) => action({ query: clientQueryMock }));
   });
@@ -40,18 +33,10 @@ describe("evaluation token endpoint", () => {
     const response = await POST(request);
 
     expect(response.status).toBe(201);
-    await expect(response.json()).resolves.toEqual({ token: "test-bearer-token" });
-    expect(clientQueryMock).toHaveBeenCalledTimes(2);
-    expect(clientQueryMock.mock.calls[0]?.[1]).toEqual([
-      expect.any(String),
-      expect.stringMatching(/^eval\+[0-9a-f-]+@twiggy\.test$/),
-      "hashed-random-password",
-      "veg",
-      ["peanut"],
-      "Hyderabad",
-      500,
-    ]);
-    expect(hashMock).toHaveBeenCalledOnce();
-    expect(clientQueryMock.mock.calls[1]?.[1]).toEqual([expect.any(String), "credential-digest"]);
+    const body = await response.json();
+    expect(Object.keys(body)).toEqual(["token"]);
+    expect(typeof body.token).toBe("string");
+    expect(body.token.trim()).toBeTruthy();
+    expect(response.headers.has("set-cookie")).toBe(false);
   });
 });

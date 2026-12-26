@@ -18,6 +18,19 @@ await withCompetitionService(async (baseUrl, db) => {
     assert.ok(!("token" in body));
   }
 
+  // Fail the second insert in a fresh disposable database. An orphan diner
+  // has no public lookup, so check this transaction invariant here.
+  await db.query("ALTER TABLE auth_sessions ADD CONSTRAINT simulate_failure CHECK (false)");
+  try {
+    const failed = await postEvalProfile(baseUrl, profile);
+    assert.equal(failed.status, 500);
+    assert.ok(!("token" in await failed.json()));
+    assert.equal((await db.query("SELECT 1 FROM users")).rowCount, 0);
+    console.log("Passed evaluation issuance rollback");
+  } finally {
+    await db.query("ALTER TABLE auth_sessions DROP CONSTRAINT simulate_failure");
+  }
+
   const clients: Client[] = [];
   async function diner(diet: string) {
     const token = await requestEvalToken(baseUrl, { ...profile, diet });
@@ -60,6 +73,15 @@ await withCompetitionService(async (baseUrl, db) => {
     for (const diet of ["veg", "jain", "eggetarian", "nonveg"]) diners.push(await diner(diet));
     assert.equal(new Set(diners.map(d => d.token)).size, diners.length);
     assert.equal(new Set(diners.map(d => d.id)).size, diners.length);
+    const expiredDiner = diners[2];
+    assert.ok(expiredDiner);
+    await db.query(`UPDATE auth_sessions SET created_at = now() - interval '13 hours',
+      expires_at = now() - interval '1 hour' WHERE user_id = $1`, [expiredDiner.id]);
+    await expiredDiner.rest("profile", "GET", undefined, 401);
+    const expiredAccess = await fetch(baseUrl + "/mcp", {
+      method: "POST", headers: { Authorization: "Bearer " + expiredDiner.token },
+    });
+    assert.equal(expiredAccess.status, 401);
     console.log("Passed profiles, concurrent issuance and MCP discovery");
 
     // Use a window extending well beyond the run, even around midnight IST.

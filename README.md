@@ -23,11 +23,10 @@ Requirements: Node.js 22+, npm, and Docker Compose.
 
    ```dotenv
    DATABASE_URL=postgres://twiggy:twiggy@localhost:5432/twiggy
-   JWT_SECRET=<a unique random value of at least 32 characters>
    SARVAM_API_KEY=
    ```
 
-   `SARVAM_API_KEY` is needed for Genie chat and live LLM evaluations, but not for unit tests, database setup, or the production build. Generate a secret locally, for example with `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`. Never commit `.env.local`.
+   `SARVAM_API_KEY` is needed for Genie chat and live LLM evaluations, but not for unit tests, database setup, or the production build. Never commit `.env.local`.
 
 3. Apply migrations, load the catalog, and start the app:
 
@@ -45,7 +44,26 @@ Requirements: Node.js 22+, npm, and Docker Compose.
 - Set `GOOGLE_ROUTES_FREE_REQUESTS` to a conservative monthly allocation for this database. Leave it at zero to disable Google requests. Despite the variable name, Twiggy counts map opens, autocomplete searches, place details, reverse geocoding and uncached routing against the same pool. At 80% it stops reserving requests. This is an application safeguard, not billing enforcement. Split allocations between databases and set provider quotas on each service.
 - Open **Restaurant map** on Home or **Choose on map** in Profile. Confirm the pin, check the address and delivery city, then save preferences. For a new order, open **Track order** under Orders. Simulated movement follows the road geometry from second 35 to second 60. No GPS feed is involved.
 
-## Test bearer token
+## Browser and assistant sessions
+
+Sign up or log in through Twiggy. The browser sends a persistent HttpOnly cookie for 30 days. A successful sign-out revokes that login, expires its cookie and clears private UI state. Other browsers and assistants stay connected. Sign back in as the same diner to resume saved Conversations and the active Shopping Cycle. Retry temporary failures without repeating an order.
+
+For a registered diner, request a separate token per assistant from a trusted client. Use HTTPS outside localhost and enter the password only in a trusted credential prompt.
+
+```powershell
+$login = Get-Credential -Message "Enter your Twiggy email and password"
+$token = (Invoke-RestMethod -Method Post -Uri http://localhost:3000/api/auth/mcp/token `
+  -ContentType "application/json" -Body (@{
+    email = $login.UserName
+    password = $login.GetNetworkCredential().Password
+  } | ConvertTo-Json)).token
+```
+
+Store the returned token in the assistant's secret store. Registered and evaluation MCP tokens expire after 12 hours. Lifetimes are fixed with no automatic renewal. To replace a registered token, repeat the request and update the assistant's bearer header. Issuing another token leaves earlier sessions active. To revoke one, call `GET /api/auth/sessions` with your bearer or browser cookie, then `DELETE /api/auth/sessions` with JSON `{"sessionId":"<id>"}` for that session. Use a same-origin request for cookie mutations.
+
+**JWT cutover.** Apply migration 009 before enabling opaque sessions. Arrange replacement credentials before withdrawing legacy access. Where the new endpoint is available, provision and test the replacement ahead of time. Otherwise reconnect at cutover. All JWTs immediately receive 401 with no grace period. Browser JWT holders sign in again. Registered assistants use the password flow above. Evaluation clients request a fresh diner below. Existing opaque sessions keep their expiry. Remove the obsolete JWT secret from deployment settings after retiring old instances.
+
+## Evaluation bearer token
 
 Automated evaluations can create a fresh user and token without signup:
 
@@ -56,7 +74,7 @@ $result = Invoke-RestMethod -Method Post -Uri http://localhost:3000/api/eval/tok
 $token = $result.token
 ```
 
-The endpoint accepts `veg`, `jain`, `eggetarian`, or `nonveg`; allergens, city, and budget are stored on that new user. The returned token is a bearer token accepted by `/mcp` and the REST APIs.
+The endpoint accepts `veg`, `jain`, `eggetarian`, or `nonveg`; allergens, city, and budget are stored on that new user. Expect HTTP 201 with only `{"token":"<opaque string>"}` and no cookie. Repeating the profile creates a different diner. Use the same bearer immediately for `GET /api/profile` and Streamable HTTP `/mcp`, then list tools and call `view_cart` to check the empty cart. A cookie alone cannot authorize MCP. An invalid explicit bearer returns 401 even with a valid browser cookie.
 
 ## MCP client
 
@@ -119,7 +137,11 @@ npm test
 npm run typecheck
 npm run lint
 npm run build
+npm run test:competition
+npm run test:sessions
 ```
+
+The last two commands start temporary Next.js apps and disposable PostgreSQL 17 Docker containers. The competition suite uses the real MCP SDK and REST. The session suite also requires installed Google Chrome. See [migration verification](docs/session-migration.md) for results and remaining limitations.
 
 ## Dataset notes
 
@@ -133,4 +155,4 @@ Keep the dataset IDs unchanged; automated examples use IDs such as `R001` and `D
 
 ## Deployment
 
-The app is Next.js and can be deployed to Vercel with a managed PostgreSQL database such as Neon. Configure `DATABASE_URL`, a strong `JWT_SECRET`, and `SARVAM_API_KEY` in the deployment environment; configure the optional Google Routes variables as described above. Run `npm run db:setup` once against the production database before serving traffic. This repository is Vercel-ready but is not deployed by this project.
+The app is Next.js and can be deployed to Vercel with a managed PostgreSQL database such as Neon. Configure `DATABASE_URL` and `SARVAM_API_KEY` in the deployment environment; configure the optional Google Routes variables as described above. Run `npm run db:setup` once against the production database before serving traffic. This repository is Vercel-ready but is not deployed by this project.

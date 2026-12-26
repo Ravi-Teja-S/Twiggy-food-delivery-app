@@ -1,11 +1,50 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { credentialDigest } from "../src/lib/auth.js";
 import { requestEvalToken } from "./eval-http.js";
 import { chromium } from "playwright-core";
 import { withCompetitionService } from "./competition-service.js";
 
+// A stale deployment setting must never make an old, correctly signed token valid.
+const oldSecret = randomUUID();
+process.env.JWT_SECRET = oldSecret;
 await withCompetitionService(async (baseURL, db) => {
+  const profileDir = await mkdtemp(join(tmpdir(), "twiggy-chrome-"));
+  const launch = () => chromium.launchPersistentContext(profileDir, { channel: "chrome", baseURL });
+  try {
+    const initial = await launch();
+    try {
+      const signup = await initial.request.post("/api/auth/signup", {
+        headers: { origin: baseURL },
+        data: { email: "restart@example.com", password: "session-test", diet: "veg", city: "Pune", address: "Test street" },
+      });
+      assert.equal(signup.status(), 201);
+      assert.deepEqual(await signup.json(), { ok: true });
+      const page = await initial.newPage();
+      await page.goto("/");
+      await page.evaluate(() => localStorage.setItem("twiggy-token", "obsolete"));
+    } finally {
+      await initial.close();
+    }
+    const restarted = await launch();
+    try {
+      const page = await restarted.newPage();
+      await page.goto("/");
+      await page.getByRole("button", { name: /Open profile for/ }).waitFor();
+      const cookie = (await restarted.cookies()).find(c => c.name === "twiggy-web");
+      assert.ok(cookie?.httpOnly && cookie.sameSite === "Lax");
+      const storage = await page.evaluate(() => JSON.stringify([document.cookie, localStorage, sessionStorage]));
+      assert.ok(!storage.includes(cookie.value) && !storage.includes("twiggy-token"));
+      console.log("Passed persistent Chrome restart and script storage checks");
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    await rm(profileDir, { recursive: true, force: true, maxRetries: 3 });
+  }
   const browser = await chromium.launch({ channel: "chrome" });
   try {
     const signingOutBrowser = await browser.newContext({ baseURL });
@@ -19,7 +58,27 @@ await withCompetitionService(async (baseURL, db) => {
     const login = () => survivingBrowser.request.post("/api/auth/login", { headers, data: credentials });
     assert.equal((await login()).status(), 200);
     const original = await signingOutBrowser.storageState();
+    const web = original.cookies.find(c => c.name === "twiggy-web");
+    assert.ok(web);
+    assert.equal((await signingOutBrowser.request.post("/mcp")).status(), 401);
+    for (const token of ["unknown", web.value]) {
+      const headers = { authorization: "Bearer " + token };
+      assert.equal((await signingOutBrowser.request.get("/api/profile", { headers })).status(), 401);
+      assert.equal((await signingOutBrowser.request.post("/mcp", { headers })).status(), 401);
+    }
+    assert.equal((await signingOutBrowser.request.patch("/api/profile", {
+      headers: { origin: "https://other.example", "sec-fetch-site": "cross-site" }, data: { budget: 12345 },
+    })).status(), 401);
+    assert.notEqual((await (await signingOutBrowser.request.get("/api/profile")).json()).user.budget, 12345);
     const owner = (await (await signingOutBrowser.request.get("/api/profile")).json()).user.id;
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const claims = { sub: owner, email: credentials.email, exp: Math.floor(Date.now() / 1000) + 3600 };
+    const signed = encode({ alg: "HS256" }) + "." + encode(claims);
+    const legacy = signed + "." + createHmac("sha256", oldSecret).update(signed).digest("base64url");
+    const legacyHeaders = { authorization: "Bearer " + legacy };
+    assert.equal((await signingOutBrowser.request.get("/api/profile", { headers: legacyHeaders })).status(), 401);
+    assert.equal((await signingOutBrowser.request.post("/mcp", { headers: legacyHeaders })).status(), 401);
+    console.log("Passed signed JWT rejection with a valid browser cookie");
     const conversation = randomUUID();
     const cart = randomUUID();
     await db.query("INSERT INTO chat_sessions (id,user_id) VALUES ($1,$2)", [conversation, owner]);
@@ -27,18 +86,31 @@ await withCompetitionService(async (baseURL, db) => {
       [conversation, { role: "user", content: "Private dinner" }]);
     await db.query("INSERT INTO carts (id,user_id) VALUES ($1,$2)", [cart, owner]);
 
+    const issue = (password: string) => fetch(baseURL + "/api/auth/mcp/token", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...credentials, password }),
+    });
+    assert.equal((await issue("incorrect")).status, 401);
     async function assistant() {
-      const token = randomUUID();
-      const id = randomUUID();
-      await db.query(`INSERT INTO auth_sessions (id,user_id,session_type,credential_digest,expires_at)
-        VALUES ($1,$2,'MCP',$3,now()+interval '1 hour')`, [id, owner, credentialDigest(token)]);
+      const response = await issue(credentials.password);
+      assert.equal(response.status, 201);
+      assert.equal(response.headers.has("set-cookie"), false);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      const { token } = await response.json();
+      assert.ok(typeof token === "string" && token);
+      const headers = { authorization: "Bearer " + token };
+      const profile = await fetch(baseURL + "/api/profile", { headers });
+      assert.equal((await profile.json()).user.id, owner);
+      const { sessions } = await (await fetch(baseURL + "/api/auth/sessions", { headers })).json();
+      const current = sessions.find((s: { current: boolean }) => s.current);
+      assert.equal(current.type, "MCP");
       const list = () => fetch(baseURL + "/mcp", {
         method: "POST",
         headers: { authorization: "Bearer " + token, "content-type": "application/json",
           accept: "application/json, text/event-stream" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
       });
-      return { id, list };
+      return { id: current.id, list };
     }
     const first = await assistant();
     const second = await assistant();
@@ -217,6 +289,39 @@ await withCompetitionService(async (baseURL, db) => {
     await page.getByRole("heading", { name: "Log in to Twiggy" }).waitFor();
     await assertPreviousDinerHidden();
     console.log("Passed expiry and different-diner isolation");
+
+    // Complete the recovered Shopping Cycle with the surviving WEB session.
+    const preview = async () => {
+      const response = await survivingBrowser.request.post("/api/orders/preview", { headers, data: {} });
+      assert.equal(response.status(), 200);
+      return (await response.json()).confirmationId;
+    };
+    const place = (confirmationId?: string) => survivingBrowser.request.post("/api/orders/place", {
+      headers, data: { confirmationId, deliveryConfirmed: true },
+    });
+    assert.equal((await place()).status(), 400);
+    const expired = await preview();
+    await db.query("UPDATE order_confirmations SET expires_at = now() - interval '1 minute' WHERE id = $1", [expired]);
+    assert.equal((await place(expired)).status(), 409);
+    const changed = await preview();
+    assert.equal((await addRice()).status(), 200);
+    assert.equal((await place(changed)).status(), 409);
+    const fresh = await preview();
+    const stream = await survivingBrowser.request.post("/api/chat", { headers, data: { text: "Hello" } });
+    assert.equal(stream.status(), 200);
+    assert.match(stream.headers()["content-type"] ?? "", /text\/event-stream/);
+    assert.match(await stream.text(), /event: cart[\s\S]*event: done/);
+    // An Order Preview from the cart is not pending in this Conversation.
+    assert.equal((await survivingBrowser.request.post("/api/chat/confirm", {
+      headers, data: { sessionId: conversation, confirmationId: fresh, deliveryConfirmed: true },
+    })).status(), 409);
+    const placed = await place(fresh);
+    assert.equal(placed.status(), 201);
+    const order = await placed.json();
+    assert.equal((await survivingBrowser.request.get("/api/orders/" + order.id)).status(), 200);
+    assert.equal((await place(fresh)).status(), 409);
+    assert.equal((await (await survivingBrowser.request.get("/api/orders")).json()).orders.length, 1);
+    console.log("Passed cookie checkout and single-use Order Approval");
   } finally {
     await browser.close();
   }

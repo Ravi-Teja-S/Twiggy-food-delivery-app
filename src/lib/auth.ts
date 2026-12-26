@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
-import { SignJWT, jwtVerify } from "jose";
-import { query } from "@/lib/db";
+import { getPool, query } from "@/lib/db";
+import type { PoolClient } from "pg";
 import type { AuthenticatedUser } from "@/lib/types";
 
 type UserRow = {
@@ -15,7 +15,7 @@ type UserRow = {
   longitude: number | null;
 };
 
-export function createOpaqueCredential(): string {
+function createOpaqueCredential(): string {
   return randomBytes(32).toString("base64url");
 }
 
@@ -26,12 +26,22 @@ export function credentialDigest(credential: string): string {
 export const WEB_COOKIE_NAME = "twiggy-web";
 export const WEB_SESSION_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
 
+export async function createMcpSession(userId: string, db: Pick<PoolClient, "query"> = getPool()): Promise<string> {
+  const credential = createOpaqueCredential();
+  await db.query(
+    `INSERT INTO auth_sessions (user_id, session_type, credential_digest, expires_at)
+     VALUES ($1, 'MCP', $2, now() + interval '12 hours')`,
+    [userId, credentialDigest(credential)],
+  );
+  return credential;
+}
+
 export async function createWebSession(userId: string): Promise<string> {
   const credential = createOpaqueCredential();
   await query(
     `INSERT INTO auth_sessions (user_id, session_type, credential_digest, expires_at)
-     VALUES ($1, 'WEB', $2, now() + interval '30 days')`,
-    [userId, credentialDigest(credential)],
+     VALUES ($1, 'WEB', $2, now() + $3 * interval '1 second')`,
+    [userId, credentialDigest(credential), WEB_SESSION_MAX_AGE_SECONDS],
   );
   return credential;
 }
@@ -99,82 +109,35 @@ export function isSameOriginMutation(request: Request): boolean {
   return fetchSite === "same-origin";
 }
 
-function jwtSecret(): Uint8Array {
-  const secret = process.env.JWT_SECRET;
-  if (!secret || secret.length < 32) {
-    throw new Error("JWT_SECRET must be set to at least 32 characters.");
-  }
-  return new TextEncoder().encode(secret);
-}
-
-export async function createAccessToken(user: Pick<AuthenticatedUser, "id" | "email">): Promise<string> {
-  return new SignJWT({ email: user.email })
-    .setProtectedHeader({ alg: "HS256" })
-    .setSubject(user.id)
-    .setIssuedAt()
-    .setExpirationTime("12h")
-    .sign(jwtSecret());
-}
-
 export async function getAuthenticatedUser(
   request: Request,
   options: { allowWebCookie?: boolean } = {},
 ): Promise<AuthenticatedUser | null> {
   const authorization = request.headers.get("authorization");
+  const type = authorization === null ? "WEB" : "MCP";
+  let credential: string | null;
   if (authorization !== null) {
     if (!authorization.startsWith("Bearer ")) return null;
-    const credential = authorization.slice(7);
-    if (!credential) return null;
-
-    // Opaque credentials are resolved on every request. Keep MCP and legacy JWT clients valid.
-    if (credential.split(".").length !== 3) {
-      const result = await query<UserRow>(
-        `SELECT u.id, u.email, u.diet, u.allergens, u.city, u.address, u.default_budget, u.latitude, u.longitude
-         FROM auth_sessions s JOIN users u ON u.id = s.user_id
-         WHERE s.credential_digest = $1 AND s.session_type = 'MCP'
-           AND s.revoked_at IS NULL AND s.expires_at > now()`,
-        [credentialDigest(credential)],
-      );
-      const row = result.rows[0];
-      return row ? userFromRow(row) : null;
-    }
-
-    const secret = jwtSecret();
-    let userId: string;
-    try {
-      const verified = await jwtVerify(credential, secret);
-      if (!verified.payload.sub) return null;
-      userId = verified.payload.sub;
-    } catch {
+    credential = authorization.slice(7);
+  } else {
+    if (options.allowWebCookie === false) return null;
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(request.method) && !isSameOriginMutation(request)) {
       return null;
     }
-
-    const result = await query<UserRow>(
-      `SELECT id, email, diet, allergens, city, address, default_budget, latitude, longitude
-       FROM users WHERE id = $1`,
-      [userId],
-    );
-    const row = result.rows[0];
-    return row ? userFromRow(row) : null;
+    credential = cookieValue(request, WEB_COOKIE_NAME);
   }
-
-  if (options.allowWebCookie === false) return null;
-  const credential = cookieValue(request, WEB_COOKIE_NAME);
   if (!credential) return null;
-  if (["POST", "PUT", "PATCH", "DELETE"].includes(request.method.toUpperCase()) && !isSameOriginMutation(request)) {
-    return null;
-  }
   const result = await query<UserRow>(
     `SELECT u.id, u.email, u.diet, u.allergens, u.city, u.address, u.default_budget, u.latitude, u.longitude
      FROM auth_sessions s JOIN users u ON u.id = s.user_id
-     WHERE s.credential_digest = $1 AND s.session_type = 'WEB'
+     WHERE s.credential_digest = $1 AND s.session_type = $2
        AND s.revoked_at IS NULL AND s.expires_at > now()`,
-    [credentialDigest(credential)],
+    [credentialDigest(credential), type],
   );
   const row = result.rows[0];
   // A different tab may have replaced the cookie. This hint can only reject a mismatch.
   const expectedDiner = request.headers.get("x-twiggy-diner");
-  if (expectedDiner !== null && expectedDiner !== row?.id) return null;
+  if (type === "WEB" && expectedDiner !== null && expectedDiner !== row?.id) return null;
   return row ? userFromRow(row) : null;
 }
 
