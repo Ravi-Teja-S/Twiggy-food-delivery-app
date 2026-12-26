@@ -578,21 +578,25 @@ export default function GenieApp() {
   useEffect(() => {
     window.localStorage.removeItem("twiggy-token");
     let active = true;
-    void api<{ user: UserProfile }>("/api/profile")
-      .then(() => {
+    void (async () => {
+      try {
+        const result = await api<{ user: UserProfile }>("/api/profile");
+        if (!active) return;
+        setProfile(result.user);
+        setAuthenticated(true);
+        setSessionChecked(true);
+        await Promise.all([refreshCart(), refreshOrders(), loadDiscovery(result.user)]);
+      } catch {
         if (active) {
-          setAuthenticated(true);
           setSessionChecked(true);
         }
-      })
-      .catch(() => {
-        if (active) setSessionChecked(true);
-      });
+      }
+    })();
     return () => { active = false; };
-  }, [api]);
+  }, [api, loadDiscovery, refreshCart, refreshOrders]);
 
   useEffect(() => {
-    if (!authenticated) return;
+    if (!authenticated || profile) return;
     let active = true;
     void (async () => {
       try {
@@ -618,7 +622,7 @@ export default function GenieApp() {
     return () => {
       active = false;
     };
-  }, [api, authenticated, loadDiscovery, refreshCart, refreshOrders]);
+  }, [api, authenticated, loadDiscovery, profile, refreshCart, refreshOrders]);
 
   useEffect(() => {
     if (!authenticated || !sessionId) return;
