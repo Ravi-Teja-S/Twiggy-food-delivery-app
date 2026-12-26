@@ -20,7 +20,7 @@ const dishes = ["A", "A", "B"].map((restaurantName, i) => ({
   price: 150 - i * 10, etaMinutes: 20 + i, rating: 4, spiceLevel: 3, prepMinutes: 5,
   exactMatch: true, cuisine: "South Indian", orderability: { allowed: true, reasons: [] },
 }));
-const page = { dishes, cuisines: context.cuisines, searchContext: context, nextCursor: "3", hasMore: true };
+const page = { dishes, searchContext: context, nextCursor: "3.0123456789abcdef" };
 let history: unknown[];
 beforeEach(() => {
   vi.clearAllMocks();
@@ -55,7 +55,7 @@ it.each([
 
 it("paginates only the prior search", async () => {
   await turn("more options");
-  expect(mocks.search.mock.calls[0]?.[1]).toMatchObject({ ...context, cursor: "3" });
+  expect(mocks.search.mock.calls[0]?.[1]).toMatchObject({ ...context, cursor: page.nextCursor });
 });
 it("does not reuse results after a topic change", async () => {
   history.unshift({ role: "user", content: "start over" });

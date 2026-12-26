@@ -12,7 +12,8 @@ import {
   trackOrder,
   viewCart,
 } from "@/lib/commerce";
-import { catalogCuisineTypes, toolDescriptions, toolInputSchemas } from "@/lib/tool-specs";
+import { searchContextSchema } from "./dish-search";
+import { toolDescriptions, toolInputSchemas } from "@/lib/tool-specs";
 import type { AuthenticatedUser } from "@/lib/types";
 
 const dishSchema = z.object({
@@ -102,43 +103,13 @@ export function createTwiggyMcpServer(user: AuthenticatedUser): McpServer {
           etaMinutes: z.number(),
           exactMatch: z.boolean(),
         })),
-        nextCursor: portableNullableStringSchema,
-        hasMore: z.boolean(),
-        cuisines: z.array(z.enum(catalogCuisineTypes)).min(1).max(8),
-        searchContext: z.object({
-          city: z.string(),
-          cuisines: z.array(z.enum(catalogCuisineTypes)).min(1).max(8),
-          query: z.string().optional(),
-          equivalentNames: z.array(z.string()).optional(),
-          similarDishes: z.array(z.string()).optional(),
-          vegetarian: z.boolean().optional(),
-          maxPrice: z.number().optional(),
-          minRating: z.number().optional(),
-          maxEtaMinutes: z.number().optional(),
-          spicy: z.boolean().optional(),
-        }),
+        nextCursor: portableNullableStringSchema.describe("Next page token, or null on the last page."),
+        searchContext: searchContextSchema.describe("Effective filters. Spread these into the next request alongside cursor."),
       }),
     },
     async (input) => {
       try {
-        const context = input.searchContext;
-        const cuisines = input.cuisines ?? context?.cuisines;
-        if (!cuisines?.length) {
-          throw new Error("Provide cuisines for a new dish search, or pass the previous searchContext when requesting more options.");
-        }
-        return success(await searchDishes(user, {
-          city: input.city ?? context?.city,
-          cuisines,
-          query: input.query ?? context?.query,
-          equivalentNames: input.equivalentNames ?? context?.equivalentNames,
-          similarDishes: input.similarDishes ?? context?.similarDishes,
-          vegetarian: input.vegetarian ?? context?.vegetarian,
-          maxPrice: input.maxPrice ?? context?.maxPrice,
-          minRating: input.minRating ?? context?.minRating,
-          maxEtaMinutes: input.maxEtaMinutes ?? context?.maxEtaMinutes,
-          spicy: input.spicy ?? context?.spicy,
-          cursor: input.nextCursor ?? input.cursor,
-        }));
+        return success(await searchDishes(user, input));
       } catch (error) {
         return failure(error);
       }

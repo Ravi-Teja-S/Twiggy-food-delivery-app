@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { catalogCuisineTypes, searchContextSchema, type DishDiscoveryInput } from "./dish-search";
+import { createHash, randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
 import { inTransaction, query } from "@/lib/db";
 import { estimateTravelMinutes, localTravelEstimate } from "@/lib/delivery";
@@ -497,36 +498,6 @@ export async function getMenu(restaurantId: string, profile: AuthenticatedUser) 
   };
 }
 
-export type DishDiscoveryInput = {
-  city?: string | undefined;
-  cuisines: string[];
-  query?: string | undefined;
-  equivalentNames?: string[] | undefined;
-  similarDishes?: string[] | undefined;
-  vegetarian?: boolean | undefined;
-  maxPrice?: number | undefined;
-  minRating?: number | undefined;
-  maxEtaMinutes?: number | undefined;
-  spicy?: boolean | undefined;
-  cursor?: string | undefined;
-};
-
-function decodeDishDiscoveryCursor(cursor: string | undefined): number | undefined {
-  if (!cursor) return undefined;
-  if (/^\d+$/.test(cursor)) {
-    const offset = Number(cursor);
-    return offset <= 500 ? offset : undefined;
-  }
-  try {
-    const value: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
-    if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-    const offset = (value as { offset?: unknown }).offset;
-    return Number.isInteger(offset) && Number(offset) >= 0 && Number(offset) <= 500 ? Number(offset) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function normalizeDiscoveryText(value: string): string {
   return value.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
     .replace(/biriyani|biryanis/g, "biryani").replace(/parantha/g, "paratha").replace(/[^a-z0-9]+/g, " ").trim();
@@ -548,35 +519,29 @@ export function createDishMatcher(input: Pick<DishDiscoveryInput, "query" | "equ
 }
 
 /** Search relevant open restaurant menus and return catalog matches with their server-calculated orderability. */
-export async function searchDishes(profile: AuthenticatedUser, rawInput: DishDiscoveryInput) {
-  const offsetFromCursor = decodeDishDiscoveryCursor(rawInput.cursor);
-  if (rawInput.cursor && offsetFromCursor === undefined) throw new HttpError(400, "That dish search cursor is invalid. Start a new dish search.");
-  const input = rawInput;
+export async function searchDishes(profile: AuthenticatedUser, input: DishDiscoveryInput) {
+  const searchContext = searchContextSchema.parse({
+    ...input,
+    city: canonicalCity(input.city ?? profile.city) ?? input.city ?? profile.city,
+    cuisines: [...new Set(input.cuisines ?? catalogCuisineTypes)],
+  });
+  // Use the schema's stable key order. A cursor belongs to one user and filter set.
+  const tag = createHash("sha256").update(JSON.stringify([profile.id, searchContext])).digest("hex").slice(0, 16);
+  const offset = input.cursor ? Number(input.cursor.split(".")[0]) : 0;
+  if (input.cursor && (!Number.isSafeInteger(offset) || offset <= 0 || input.cursor !== offset + "." + tag)) {
+    throw new HttpError(400, "The cursor does not match this search. Omit cursor to start again.");
+  }
   const restaurants = await searchRestaurants(profile, {
-    city: input.city,
+    city: searchContext.city,
     vegetarian: input.vegetarian,
     maxPrice: input.maxPrice,
     minRating: input.minRating,
     maxEtaMinutes: input.maxEtaMinutes,
     spicy: input.spicy,
   });
-  const allowedCuisines = new Set(input.cuisines.map((cuisine) => cuisine.toLocaleLowerCase()));
-  const relevantRestaurants = restaurants.filter((restaurant) =>
-    allowedCuisines.size === 0 || allowedCuisines.has(restaurant.cuisine.toLocaleLowerCase()));
-  const cuisines = input.cuisines;
-  const searchContext = {
-    city: input.city ?? profile.city,
-    cuisines,
-    ...(input.query ? { query: input.query } : {}),
-    ...(input.equivalentNames ? { equivalentNames: input.equivalentNames } : {}),
-    ...(input.similarDishes ? { similarDishes: input.similarDishes } : {}),
-    ...(input.vegetarian === undefined ? {} : { vegetarian: input.vegetarian }),
-    ...(input.maxPrice === undefined ? {} : { maxPrice: input.maxPrice }),
-    ...(input.minRating === undefined ? {} : { minRating: input.minRating }),
-    ...(input.maxEtaMinutes === undefined ? {} : { maxEtaMinutes: input.maxEtaMinutes }),
-    ...(input.spicy === undefined ? {} : { spicy: input.spicy }),
-  };
-  if (relevantRestaurants.length === 0) return { dishes: [], nextCursor: null, hasMore: false, cuisines, searchContext };
+  const allowedCuisines = new Set(searchContext.cuisines.map(c => c.toLowerCase()));
+  const relevantRestaurants = restaurants.filter(r => allowedCuisines.has(r.cuisine.toLowerCase()));
+  if (!relevantRestaurants.length) return { dishes: [], nextCursor: null, searchContext };
 
   const result = await query<DishRow>(
     `SELECT d.id, d.restaurant_id, d.name, d.veg_type, d.jain_friendly, d.spice_level,
@@ -611,12 +576,10 @@ export async function searchDishes(profile: AuthenticatedUser, rawInput: DishDis
   const dishes = candidates.sort((left, right) =>
     left.match.preference - right.match.preference || right.rating - left.rating || left.etaMinutes - right.etaMinutes || left.name.localeCompare(right.name));
 
-  const offset = offsetFromCursor ?? 0;
   const page = dishes.slice(offset, offset + 3).map(({ match, ...dish }) => ({ ...dish, exactMatch: match.exactMatch }));
   const nextOffset = offset + page.length;
-  const hasMore = nextOffset < dishes.length;
-  const nextCursor = hasMore ? String(nextOffset) : null;
-  return { dishes: page, nextCursor, hasMore, cuisines, searchContext };
+  const nextCursor = page.length && nextOffset < dishes.length ? nextOffset + "." + tag : null;
+  return { dishes: page, nextCursor, searchContext };
 }
 
 export async function addToCart(
