@@ -326,9 +326,8 @@ function watchAppearance(refresh: () => void) {
 
 export default function GenieApp() {
   const deviceDark = useSyncExternalStore(watchAppearance, () => window.matchMedia(darkQuery).matches, () => false);
-  const [token, setToken] = useState(
-    () => (typeof window === "undefined" ? "" : window.localStorage.getItem("twiggy-token") ?? ""),
-  );
+  const [authenticated, setAuthenticated] = useState(true);
+  const [sessionChecked, setSessionChecked] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [authMode, setAuthMode] = useState<"login" | "signup">("signup");
   const [authError, setAuthError] = useState("");
@@ -503,14 +502,13 @@ export default function GenieApp() {
   const api = useCallback(
     async <T,>(url: string, init: RequestInit = {}): Promise<T> => {
       const headers = new Headers(init.headers);
-      headers.set("Authorization", `Bearer ${token}`);
       if (init.body) {
         headers.set("Content-Type", "application/json");
       }
       const response = await fetch(url, { ...init, headers });
       return responseJson<T>(response);
     },
-    [token],
+    [],
   );
 
   const cartRequestRef = useRef(0);
@@ -578,7 +576,8 @@ export default function GenieApp() {
   );
 
   useEffect(() => {
-    if (!token) {
+    window.localStorage.removeItem("twiggy-token");
+    if (!authenticated) {
       return;
     }
     let active = true;
@@ -587,29 +586,29 @@ export default function GenieApp() {
         const result = await api<{ user: UserProfile }>("/api/profile");
         if (!active) return;
         setProfile(result.user);
+        setSessionChecked(true);
         await Promise.all([refreshCart(), refreshOrders(), loadDiscovery(result.user)]);
-      } catch (error) {
+      } catch {
         if (active) {
-          window.localStorage.removeItem("twiggy-token");
           window.localStorage.removeItem("twiggy-session");
-          setToken("");
+          setAuthenticated(false);
+          setSessionChecked(true);
           setSessionId("");
           setMessages([]);
           setTrace([]);
           setActivity([]);
           setPreview(null);
           setProfile(null);
-          setAuthError(error instanceof Error ? error.message : "Could not load your profile.");
         }
       }
     })();
     return () => {
       active = false;
     };
-  }, [api, loadDiscovery, refreshCart, refreshOrders, token]);
+  }, [api, authenticated, loadDiscovery, refreshCart, refreshOrders]);
 
   useEffect(() => {
-    if (!token || !sessionId) return;
+    if (!authenticated || !sessionId) return;
     let active = true;
     void api<{ messages: ChatMessage[] }>(`/api/chat?sessionId=${encodeURIComponent(sessionId)}`)
       .then((history) => { if (active) setMessages(history.messages); })
@@ -617,14 +616,14 @@ export default function GenieApp() {
         if (active) setChatError(error instanceof Error ? error.message : "Could not load this conversation.");
       });
     return () => { active = false; };
-  }, [api, sessionId, token]);
+  }, [api, sessionId, authenticated]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, trace]);
 
   useEffect(() => {
-    if (!historyOpen || !token) return;
+    if (!historyOpen || !authenticated) return;
     let active = true;
     setHistoryBusy(true);
     setHistoryError("");
@@ -635,7 +634,7 @@ export default function GenieApp() {
       })
       .finally(() => { if (active) setHistoryBusy(false); });
     return () => { active = false; };
-  }, [api, historyOpen, token]);
+  }, [api, historyOpen, authenticated]);
 
   useEffect(() => {
     if (!profile?.city) return;
@@ -661,7 +660,7 @@ export default function GenieApp() {
 
   const hasActiveOrders = orders.some(({ status }) => status !== "DELIVERED" && status !== "CANCELLED");
   useEffect(() => {
-    if (!token || !profile) return;
+    if (!authenticated || !profile) return;
     let stopped = false;
     let pending = false;
     let timer: number;
@@ -693,7 +692,7 @@ export default function GenieApp() {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [hasActiveOrders, profile, refreshOrders, token]);
+  }, [hasActiveOrders, profile, refreshOrders, authenticated]);
 
   async function submitAuth(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -716,7 +715,7 @@ export default function GenieApp() {
               budget: 500,
             }
           : { email, password };
-      const result = await responseJson<{ token: string }>(
+      await responseJson<{ ok: true }>(
         await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -736,8 +735,8 @@ export default function GenieApp() {
       ordersInitializedRef.current = false;
       setChatError("");
       setHistoryOpen(false);
-      window.localStorage.setItem("twiggy-token", result.token);
-      setToken(result.token);
+      setAuthenticated(true);
+      setSessionChecked(false);
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : "Sign-in failed.");
     } finally {
@@ -747,9 +746,10 @@ export default function GenieApp() {
 
   function signOut() {
     discoveryRequestRef.current += 1;
-    window.localStorage.removeItem("twiggy-token");
+    void fetch("/api/auth/logout", { method: "POST" });
     window.localStorage.removeItem("twiggy-session");
-    setToken("");
+    setAuthenticated(false);
+    setSessionChecked(true);
     setProfile(null);
     setSessionId("");
     setMessages([]);
@@ -1203,7 +1203,6 @@ export default function GenieApp() {
       const response = await fetch("/api/chat", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ sessionId: sessionId || undefined, text }),
@@ -1394,7 +1393,11 @@ export default function GenieApp() {
 
   const signupCityPack = getCityPack(city);
 
-  if (!token || !profile) {
+  if (!sessionChecked) {
+    return <main className="auth-page" aria-busy="true"><p>Loading your Twiggy session…</p></main>;
+  }
+
+  if (!authenticated || !profile) {
     return (
       <main className="auth-page" data-city={signupCityPack?.id} style={cityBackdropStyle(signupCityPack?.artwork.background)}>
         <div className="auth-layout">

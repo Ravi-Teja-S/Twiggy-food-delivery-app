@@ -18,7 +18,7 @@ export async function OPTIONS(): Promise<Response> {
 }
 
 async function handleMcpRequest(request: Request): Promise<Response> {
-  const user = await getAuthenticatedUser(request);
+  const user = await getAuthenticatedUser(request, { allowWebCookie: false });
   if (!user) {
     return Response.json(
       {
