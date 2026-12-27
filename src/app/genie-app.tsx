@@ -72,6 +72,8 @@ type RestaurantResult = {
   cuisine: string;
   rating: number;
   isOpen: boolean;
+  closedLabel: string | null;
+  nextChangeAt: number | null;
   priceBand: number;
   fastestPrepMinutes: number;
   travelMinutes: number;
@@ -79,7 +81,7 @@ type RestaurantResult = {
   etaSource: "google_routes" | "haversine";
 };
 
-type RestaurantDetails = Pick<RestaurantResult, "id" | "name" | "city" | "cuisine" | "rating" | "isOpen"> & {
+type RestaurantDetails = Pick<RestaurantResult, "id" | "name" | "city" | "cuisine" | "rating" | "isOpen" | "closedLabel" | "nextChangeAt"> & {
   description: string;
   openHours: string;
 };
@@ -110,7 +112,7 @@ type MenuResponse = {
   dishes: MenuDish[];
 };
 
-type FeedDish = MenuDish & {
+type FeedDish = MenuDish & Pick<RestaurantResult, "isOpen" | "closedLabel"> & {
   restaurantName: string;
   cuisine: string;
   etaMinutes: number;
@@ -151,6 +153,10 @@ type PaymentSummary = {
   status: "DEMO_PAID" | "DUE_ON_DELIVERY";
 };
 const cities = ["Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Chennai", "Pune"];
+
+function isPreviewExpired(preview: Preview): boolean {
+  return Date.parse(preview.expiresAt) <= Date.now();
+}
 
 function approvalMessage(text: string): boolean {
   return /^(?:yes|y|yeah|yep|confirm|confirm order|place it|go ahead|proceed|do it|haan|ha)[.!]*$/i.test(
@@ -254,7 +260,7 @@ function DishTile({
 }) {
   const image = getDishImage(dish.name);
   const [imageFailed, setImageFailed] = useState(false);
-  const addBlockReason = dishAddBlockReason(dish, budget);
+  const addBlockReason = dishAddBlockReason(dish, budget, dish.isOpen);
   return (
     <article className="food-tile">
       {image && !imageFailed && (
@@ -276,7 +282,7 @@ function DishTile({
         <p className="food-cuisine">{dish.cuisine}</p>
         <h3>{dish.name}</h3>
         <p className="food-restaurant">{dish.restaurantName}</p>
-        <div className="food-meta"><span>★ {dish.rating.toFixed(1)}</span><span>~{dish.etaMinutes} min</span></div>
+        <div className="food-meta"><span>★ {dish.rating.toFixed(1)}</span><span className={dish.isOpen ? undefined : "opening-label"}>{dish.closedLabel ?? `~${dish.etaMinutes} min`}</span></div>
         <div className="food-tile-bottom">
           <strong>₹{dish.price}</strong>
           {dish.price > budget && <span className="budget-hint">Above your budget</span>}
@@ -310,7 +316,7 @@ function RestaurantTile({
       <span className="restaurant-tile-copy">
         <span className="restaurant-cuisine">{restaurant.cuisine}</span>
         <strong>{restaurant.name}</strong>
-        <span className="restaurant-meta">★ {restaurant.rating.toFixed(1)} <i /> ~{restaurant.etaMinutes} min</span>
+        <span className="restaurant-meta">★ {restaurant.rating.toFixed(1)} <i /> {restaurant.isOpen ? `~${restaurant.etaMinutes} min` : <span className="opening-label">{restaurant.closedLabel}</span>}</span>
       </span>
       <span className="restaurant-arrow" aria-hidden="true">→</span>
     </button>
@@ -324,13 +330,68 @@ function watchAppearance(refresh: () => void) {
   return () => media.removeEventListener("change", refresh);
 }
 
+function browserStorage() {
+  try {
+    return window.localStorage;
+  } catch {
+    // Browsers can allow session cookies while blocking access to web storage.
+    return undefined;
+  }
+}
+
 export default function GenieApp() {
-  const deviceDark = useSyncExternalStore(watchAppearance, () => window.matchMedia(darkQuery).matches, () => false);
-  const [token, setToken] = useState(
-    () => (typeof window === "undefined" ? "" : window.localStorage.getItem("twiggy-token") ?? ""),
+  const [loginRequired, setLoginRequired] = useState(false);
+  const [logout, setLogout] = useState<"idle" | "pending" | "failed" | "changed">("idle");
+  const logoutSession = useRef("");
+
+  async function signOut(session: string) {
+    logoutSession.current = session;
+    setLogout("pending");
+    browserStorage()?.removeItem("twiggy-session");
+    try {
+      const response = await fetch("/api/auth/logout", {
+        method: "POST", keepalive: true, headers: { "X-Twiggy-Session": session },
+      });
+      if (response.ok) setLoginRequired(true);
+      setLogout(response.ok ? "idle" : response.status === 409 ? "changed" : "failed");
+    } catch {
+      setLogout("failed");
+    }
+  }
+
+  // Unmount the entire diner tree so late responses cannot populate a new login.
+  if (logout === "idle") {
+    return <DinerSession key={loginRequired ? "login" : "diner"} loginRequired={loginRequired}
+      setLoginRequired={setLoginRequired} onSignOut={signOut} />;
+  }
+  return (
+    <main className="auth-page">
+      {logout === "pending" ? <p role="status">Signing out…</p> : logout === "changed" ? (
+        <div role="alert">
+          <p>The browser session changed. Your previous login may still be active.</p>
+          <button onClick={() => { setLoginRequired(true); setLogout("idle"); }}>Back to sign in</button>
+        </div>
+      ) : (
+        <div role="alert">
+          <p>We couldn’t confirm sign-out. Your session may still be active.</p>
+          <button onClick={() => signOut(logoutSession.current)}>Retry sign out</button>
+        </div>
+      )}
+    </main>
   );
+}
+
+function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
+  onSignOut: (session: string) => void;
+  loginRequired: boolean;
+  setLoginRequired: (required: boolean) => void;
+}) {
+  const [requests] = useState(() => new AbortController());
+  const deviceDark = useSyncExternalStore(watchAppearance, () => window.matchMedia(darkQuery).matches, () => false);
+  const [startup, setStartup] = useState<"loading" | "failed" | "ready">("loading");
+  const authenticated = startup === "ready";
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [authMode, setAuthMode] = useState<"login" | "signup">("signup");
+  const [authMode, setAuthMode] = useState<"login" | "signup">("login");
   const [authError, setAuthError] = useState("");
   const [authBusy, setAuthBusy] = useState(false);
   const [email, setEmail] = useState("");
@@ -340,17 +401,14 @@ export default function GenieApp() {
   const [address, setAddress] = useState("");
   const [allergens, setAllergens] = useState("");
 
-  const [sessionId, setSessionId] = useState(
-    () => (typeof window === "undefined" ? "" : window.localStorage.getItem("twiggy-session") ?? ""),
-  );
+  const [sessionId, setSessionId] = useState("");
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [chatSessions, setChatSessions] = useState<ChatSessionSummary[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyBusy, setHistoryBusy] = useState(false);
   const [historyError, setHistoryError] = useState("");
   const [activityExpanded, setActivityExpanded] = useState(false);
-  const [noticeVisible, setNoticeVisible] = useState(false);
-  const [noticeExpanded, setNoticeExpanded] = useState(false);
+  const [noticePhase, setNoticePhase] = useState<"collapsed" | "expanded" | "hidden">("collapsed");
   const [trace, setTrace] = useState<TraceItem[]>([]);
   const [activity, setActivity] = useState<ActivityItem[]>([]);
   const [cart, setCart] = useState<Cart | null>(null);
@@ -375,6 +433,7 @@ export default function GenieApp() {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [toastNotification, setToastNotification] = useState<AppNotification | null>(null);
   const [suggestionQuantities, setSuggestionQuantities] = useState<Record<string, number>>({});
+  const [cityRestaurants, setCityRestaurants] = useState<RestaurantResult[]>([]);
   const [restaurants, setRestaurants] = useState<RestaurantResult[]>([]);
   const [feedDishes, setFeedDishes] = useState<FeedDish[]>([]);
   const [discoveryBusy, setDiscoveryBusy] = useState(false);
@@ -500,17 +559,26 @@ export default function GenieApp() {
     };
   }, [mobileMenuOpen]);
 
+  const expectedDiner = useRef<string | null>(null);
+  const webSession = useRef("");
+  const protectedFetch = useCallback(async (url: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    if (expectedDiner.current) headers.set("X-Twiggy-Diner", expectedDiner.current);
+    if (init.body) headers.set("Content-Type", "application/json");
+    const response = await fetch(url, { ...init, headers, signal: requests.signal });
+    if (response.status === 401 && !requests.signal.aborted) {
+      requests.abort();
+      setLoginRequired(true);
+    }
+    return response;
+  }, [requests, setLoginRequired]);
+
   const api = useCallback(
     async <T,>(url: string, init: RequestInit = {}): Promise<T> => {
-      const headers = new Headers(init.headers);
-      headers.set("Authorization", `Bearer ${token}`);
-      if (init.body) {
-        headers.set("Content-Type", "application/json");
-      }
-      const response = await fetch(url, { ...init, headers });
+      const response = await protectedFetch(url, init);
       return responseJson<T>(response);
     },
-    [token],
+    [protectedFetch],
   );
 
   const cartRequestRef = useRef(0);
@@ -536,7 +604,7 @@ export default function GenieApp() {
       setDiscoveryBusy(true);
       setDiscoveryError("");
       try {
-        const searchParams = new URLSearchParams({ maxPrice: "100000", includeMenus: "featured" });
+        const searchParams = new URLSearchParams({ maxPrice: "100000", includeMenus: "featured", includeClosed: "true" });
         if (queryText.trim()) {
           searchParams.set("q", queryText.trim());
         }
@@ -545,9 +613,10 @@ export default function GenieApp() {
         );
         if (requestId !== discoveryRequestRef.current) return;
         const rankedRestaurants = [...result.restaurants].sort(
-          (left, right) => right.rating - left.rating || left.etaMinutes - right.etaMinutes,
+          (left, right) => Number(right.isOpen) - Number(left.isOpen) || right.rating - left.rating || left.etaMinutes - right.etaMinutes,
         );
         setRestaurants(rankedRestaurants);
+        if (!queryText.trim()) setCityRestaurants(rankedRestaurants);
 
         const restaurantById = new Map(rankedRestaurants.map((restaurant) => [restaurant.id, restaurant]));
         const dishes = result.menus.flatMap((menu) => {
@@ -560,9 +629,11 @@ export default function GenieApp() {
             restaurantName: menu.restaurant.name,
             cuisine: menu.restaurant.cuisine,
             etaMinutes: restaurant.etaMinutes,
+            isOpen: restaurant.isOpen,
+            closedLabel: restaurant.closedLabel,
           }));
         });
-        setFeedDishes(rankDishRecommendations(dishes, activeProfile.budget));
+        setFeedDishes(rankDishRecommendations(dishes, activeProfile.budget).sort((a, b) => Number(b.isOpen) - Number(a.isOpen)));
         setActiveSearch(queryText.trim());
       } catch (error) {
         if (requestId === discoveryRequestRef.current) {
@@ -578,56 +649,80 @@ export default function GenieApp() {
   );
 
   useEffect(() => {
-    if (!token) {
-      return;
+    if (!profile || discoveryBusy) return;
+    const next = Math.min(...cityRestaurants.map(r => r.nextChangeAt ?? Infinity));
+    if (!Number.isFinite(next)) return;
+    const timer = window.setTimeout(async () => {
+      if (activeSearch) {
+        try {
+          const result = await api<{ restaurants: RestaurantResult[] }>("/api/restaurants?includeClosed=true");
+          setCityRestaurants(result.restaurants);
+        } catch {
+          // Discovery below handles authentication and retry feedback.
+        }
+      }
+      void loadDiscovery(profile, activeSearch);
+    }, Math.max(1000, next - Date.now() + 250, discoveryError ? 30000 : 0));
+    return () => window.clearTimeout(timer);
+  }, [activeSearch, api, cityRestaurants, discoveryBusy, discoveryError, loadDiscovery, profile]);
+
+  const restoreConversation = useCallback(async () => {
+    const saved = browserStorage()?.getItem("twiggy-session");
+    if (saved) {
+      // A selected thread can be older than the first page of recent conversations.
+      const response = await protectedFetch(`/api/chat?sessionId=${encodeURIComponent(saved)}`);
+      if (response.status !== 404 && response.status !== 400) {
+        return responseJson<{ sessionId: string; messages: ChatMessage[] }>(response);
+      }
+      browserStorage()?.removeItem("twiggy-session");
     }
+    const { sessions } = await api<{ sessions: ChatSessionSummary[] }>("/api/chat");
+    const latest = sessions[0];
+    if (!latest) return { sessionId: "", messages: [] };
+    return api<{ sessionId: string; messages: ChatMessage[] }>(`/api/chat?sessionId=${latest.id}`);
+  }, [api, protectedFetch]);
+
+  useEffect(() => {
+    if (loginRequired || startup !== "loading") return;
+    browserStorage()?.removeItem("twiggy-token");
     let active = true;
     void (async () => {
       try {
-        const result = await api<{ user: UserProfile }>("/api/profile");
+        const response = await protectedFetch("/api/profile");
+        const { user } = await responseJson<{ user: UserProfile }>(response);
         if (!active) return;
-        setProfile(result.user);
-        await Promise.all([refreshCart(), refreshOrders(), loadDiscovery(result.user)]);
-      } catch (error) {
-        if (active) {
-          window.localStorage.removeItem("twiggy-token");
-          window.localStorage.removeItem("twiggy-session");
-          setToken("");
-          setSessionId("");
-          setMessages([]);
-          setTrace([]);
-          setActivity([]);
-          setPreview(null);
-          setProfile(null);
-          setAuthError(error instanceof Error ? error.message : "Could not load your profile.");
-        }
+        webSession.current = response.headers.get("X-Twiggy-Session") ?? "";
+        if (!webSession.current) throw new Error("Missing browser session ID.");
+        expectedDiner.current = user.id;
+        const [history] = await Promise.all([restoreConversation(), refreshCart(), refreshOrders()]);
+        if (!active) return;
+        setSessionId(history.sessionId);
+        setMessages(history.messages);
+        setProfile(user);
+        setStartup("ready");
+        void loadDiscovery(user);
+      } catch {
+        if (active) setStartup("failed");
       }
     })();
-    return () => {
-      active = false;
-    };
-  }, [api, loadDiscovery, refreshCart, refreshOrders, token]);
-
-  useEffect(() => {
-    if (!token || !sessionId) return;
-    let active = true;
-    void api<{ messages: ChatMessage[] }>(`/api/chat?sessionId=${encodeURIComponent(sessionId)}`)
-      .then((history) => { if (active) setMessages(history.messages); })
-      .catch((error: unknown) => {
-        if (active) setChatError(error instanceof Error ? error.message : "Could not load this conversation.");
-      });
     return () => { active = false; };
-  }, [api, sessionId, token]);
+  }, [protectedFetch, startup, loginRequired, restoreConversation, loadDiscovery, refreshCart, refreshOrders]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, trace]);
 
+  function toggleHistory() {
+    if (!historyOpen) {
+      setHistoryBusy(true);
+      setHistoryError("");
+    }
+    setHistoryOpen(!historyOpen);
+  }
+
   useEffect(() => {
-    if (!historyOpen || !token) return;
+    if (!historyOpen || !authenticated) return;
     let active = true;
-    setHistoryBusy(true);
-    setHistoryError("");
     void api<{ sessions: ChatSessionSummary[] }>("/api/chat")
       .then((result) => { if (active) setChatSessions(result.sessions); })
       .catch((error: unknown) => {
@@ -635,14 +730,12 @@ export default function GenieApp() {
       })
       .finally(() => { if (active) setHistoryBusy(false); });
     return () => { active = false; };
-  }, [api, historyOpen, token]);
+  }, [api, historyOpen, authenticated]);
 
   useEffect(() => {
     if (!profile?.city) return;
-    setNoticeVisible(true);
-    setNoticeExpanded(false);
-    const expandTimer = window.setTimeout(() => setNoticeExpanded(true), 750);
-    const dismissTimer = window.setTimeout(() => setNoticeVisible(false), 4_500);
+    const expandTimer = window.setTimeout(() => setNoticePhase("expanded"), 750);
+    const dismissTimer = window.setTimeout(() => setNoticePhase("hidden"), 4_500);
     return () => {
       window.clearTimeout(expandTimer);
       window.clearTimeout(dismissTimer);
@@ -661,7 +754,7 @@ export default function GenieApp() {
 
   const hasActiveOrders = orders.some(({ status }) => status !== "DELIVERED" && status !== "CANCELLED");
   useEffect(() => {
-    if (!token || !profile) return;
+    if (!authenticated || !profile) return;
     let stopped = false;
     let pending = false;
     let timer: number;
@@ -693,7 +786,7 @@ export default function GenieApp() {
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, [hasActiveOrders, profile, refreshOrders, token]);
+  }, [hasActiveOrders, profile, refreshOrders, authenticated]);
 
   async function submitAuth(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -716,28 +809,14 @@ export default function GenieApp() {
               budget: 500,
             }
           : { email, password };
-      const result = await responseJson<{ token: string }>(
+      await responseJson<{ ok: true }>(
         await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         }),
       );
-      window.localStorage.removeItem("twiggy-session");
-      setSessionId("");
-      setMessages([]);
-      setTrace([]);
-      setActivity([]);
-      setPreview(null);
-      setNotifications([]);
-      setToastNotification(null);
-      setNotificationsOpen(false);
-      orderStatusesRef.current.clear();
-      ordersInitializedRef.current = false;
-      setChatError("");
-      setHistoryOpen(false);
-      window.localStorage.setItem("twiggy-token", result.token);
-      setToken(result.token);
+      setLoginRequired(false);
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : "Sign-in failed.");
     } finally {
@@ -746,55 +825,36 @@ export default function GenieApp() {
   }
 
   function signOut() {
-    discoveryRequestRef.current += 1;
-    window.localStorage.removeItem("twiggy-token");
-    window.localStorage.removeItem("twiggy-session");
-    setToken("");
-    setProfile(null);
-    setSessionId("");
-    setMessages([]);
-    setTrace([]);
-    setActivity([]);
-    setPreview(null);
-    setCart(null);
-    setOrders([]);
-    setAccountOpen(false);
-    setTrackingId(null);
-    setConfirmedLocation(null);
-    setEditingDelivery(false);
-    setNotifications([]);
-    setToastNotification(null);
-    setNotificationsOpen(false);
-    orderStatusesRef.current.clear();
-    ordersInitializedRef.current = false;
-    setPaymentSummary(null);
-    setRestaurantDetails(null);
-    setRestaurantDishes([]);
-    setCartOpen(false);
-    setShoppingError("");
-    setView("home");
-    setMobileMenuOpen(false);
-    setRestaurants([]);
-    setFeedDishes([]);
-    setChatOpen(false);
-    setChatMinimized(false);
-    setChatMaximized(false);
+    requests.abort();
+    onSignOut(webSession.current);
   }
-
-  function openConversation(id: string) {
+  const conversationRequest = useRef(0);
+  async function openConversation(id: string) {
+    setHistoryOpen(false);
+    browserStorage()?.setItem("twiggy-session", id);
+    if (id === sessionId && !chatError) return;
+    const request = ++conversationRequest.current;
+    setChatError("");
     setHistoryError("");
     setMessages([]);
     setTrace([]);
     setActivity([]);
     setPreview(null);
     setSessionId(id);
-    window.localStorage.setItem("twiggy-session", id);
-    setHistoryOpen(false);
+    try {
+      const history = await api<{ messages: ChatMessage[] }>(`/api/chat?sessionId=${encodeURIComponent(id)}`);
+      if (request === conversationRequest.current) setMessages(history.messages);
+    } catch (error) {
+      if (request === conversationRequest.current) {
+        setChatError(error instanceof Error ? error.message : "Could not load this conversation.");
+      }
+    }
   }
 
   function startNewConversation() {
+    conversationRequest.current++;
     setSessionId("");
-    window.localStorage.removeItem("twiggy-session");
+    browserStorage()?.removeItem("twiggy-session");
     setMessages([]);
     setTrace([]);
     setActivity([]);
@@ -1000,6 +1060,7 @@ export default function GenieApp() {
     const { user } = await api<{ user: UserProfile }>("/api/profile", {
       method: "PATCH", body: JSON.stringify(changes),
     });
+    if (user.city !== profile?.city) setNoticePhase("collapsed");
     setProfile(user);
     if (!destination && accountTab !== "preferences") return;
     setPreview(null);
@@ -1086,7 +1147,7 @@ export default function GenieApp() {
       setPaymentError("Please explicitly approve this order above ₹2,000 before continuing.");
       return;
     }
-    if (Date.parse(preview.expiresAt) <= Date.now()) {
+    if (isPreviewExpired(preview)) {
       setPreview(null);
       setPaymentError("Preview expired. Review your order again.");
       return;
@@ -1200,12 +1261,8 @@ export default function GenieApp() {
       });
     };
     try {
-      const response = await fetch("/api/chat", {
+      const response = await protectedFetch("/api/chat", {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          "Content-Type": "application/json",
-        },
         body: JSON.stringify({ sessionId: sessionId || undefined, text }),
       });
       if (!response.ok) {
@@ -1230,7 +1287,7 @@ export default function GenieApp() {
         const data = JSON.parse(dataLine.slice(5).trim()) as Record<string, unknown>;
         if (eventName === "session" && typeof data.sessionId === "string") {
           setSessionId(data.sessionId);
-          window.localStorage.setItem("twiggy-session", data.sessionId);
+          browserStorage()?.setItem("twiggy-session", data.sessionId);
         } else if (eventName === "text" && typeof data.text === "string") {
           assistantCompleted = true;
           const suggestions = Array.isArray(data.suggestions) ? data.suggestions as ChatDishSuggestion[] : undefined;
@@ -1325,6 +1382,7 @@ export default function GenieApp() {
 
       while (true) {
         const { done, value } = await reader.read();
+        if (requests.signal.aborted) return;
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const blocks = buffer.split(/\r?\n\r?\n/);
@@ -1394,7 +1452,22 @@ export default function GenieApp() {
 
   const signupCityPack = getCityPack(city);
 
-  if (!token || !profile) {
+  if (startup === "failed") {
+    return (
+      <main className="auth-page">
+        <div role="alert">
+          <p>We couldn’t load your saved data. Please try again.</p>
+          <button className="primary-button" onClick={() => setStartup("loading")}>Retry</button>
+        </div>
+      </main>
+    );
+  }
+
+  if (!loginRequired && startup === "loading") {
+    return <main className="auth-page" aria-busy="true"><p>Loading your Twiggy session…</p></main>;
+  }
+
+  if (!authenticated || !profile) {
     return (
       <main className="auth-page" data-city={signupCityPack?.id} style={cityBackdropStyle(signupCityPack?.artwork.background)}>
         <div className="auth-layout">
@@ -1473,6 +1546,10 @@ export default function GenieApp() {
     );
   }
 
+  const availability = new Map([...cityRestaurants, ...restaurants].map(r => [r.id, r]));
+  const closedFor = (id?: string | null) => id ? availability.get(id)?.closedLabel : undefined;
+  const cartClosure = closedFor(cart?.restaurantId);
+  const menuStatus = restaurantDetails && (availability.get(restaurantDetails.id) ?? restaurantDetails);
   const recommendedRestaurants = showAllRestaurants ? restaurants : restaurants.slice(0, 8);
   const recommendedDishes = feedDishes.slice(0, 8);
   const cityPack = getCityPack(profile.city);
@@ -1692,8 +1769,8 @@ export default function GenieApp() {
               ) : <div className="city-hero-art city-hero-art-neutral" aria-hidden="true" />}
             </section>
 
-            {noticeVisible && (
-              <div className={`city-toast${noticeExpanded ? " is-expanded" : ""}`} aria-live="polite">
+            {noticePhase !== "hidden" && (
+              <div className={`city-toast${noticePhase === "expanded" ? " is-expanded" : ""}`} aria-live="polite">
                 <CityNotice pack={cityPack}>
                   <strong>Good food, your way</strong>
                   <span>Your city sets the scene. Your preferences shape every recommendation.</span>
@@ -1771,7 +1848,7 @@ export default function GenieApp() {
                 <section className="feed-section">
                   <div className="section-heading">
                     <div><p className="eyebrow">HANDPICKED FOR YOU</p><h2>Recommended restaurants</h2></div>
-                    <span>{discoveryBusy ? "Loading restaurants…" : `${showAllRestaurants ? restaurants.length : Math.min(8, restaurants.length)} of ${restaurants.length} open restaurants · top rated first`}</span>
+                    <span>{discoveryBusy ? "Loading restaurants…" : `${showAllRestaurants ? restaurants.length : Math.min(8, restaurants.length)} of ${restaurants.length} restaurants · open first`}</span>
                   </div>
                   {!discoveryBusy && restaurants.length > 0 && <TwiggyMap api={api} restaurants={restaurants} />}
                   {discoveryBusy ? <p className="feed-message">Finding great spots around you…</p> : (
@@ -1783,7 +1860,7 @@ export default function GenieApp() {
                         <CityEmptyState
                           pack={cityPack}
                           title="No restaurants found"
-                          description={`No open restaurants with dishes matching your profile were found in ${profile.city}.`}
+                          description={`No restaurants with dishes matching your profile were found in ${profile.city}.`}
                         />
                       )}
                     </div>
@@ -1887,7 +1964,7 @@ export default function GenieApp() {
                     <div>
                       <p>{restaurantDetails.cuisine} · {restaurantDetails.city}</p>
                       <h1>{restaurantDetails.name}</h1>
-                      <span className="restaurant-detail-rating">★ {restaurantDetails.rating.toFixed(1)} <i /> {restaurantDetails.isOpen ? "Open now" : "Closed now"}</span>
+                      <span className="restaurant-detail-rating">★ {restaurantDetails.rating.toFixed(1)} <i /> {menuStatus?.closedLabel ?? "Open now"}</span>
                     </div>
                   </div>
                 </section>
@@ -1916,9 +1993,9 @@ export default function GenieApp() {
                           </div>
                           <div className="restaurant-menu-action">
                             <strong>₹{dish.price}</strong>
-                            <span className="add-button-tooltip" aria-label={dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen) ? `Cannot add ${dish.name}: ${dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen)}` : undefined} tabIndex={dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen) ? 0 : undefined}>
-                              <button className="add-dish-button" disabled={shoppingBusy === dish.id || Boolean(dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen))} onClick={() => void addDishToCart(dish.id, dish.name)}>{shoppingBusy === dish.id ? "Adding…" : "Add to cart"}</button>
-                              {dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen) && <span className="add-button-hint" role="tooltip">{dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen)}</span>}
+                            <span className="add-button-tooltip" aria-label={dishAddBlockReason(dish, profile.budget, menuStatus?.isOpen) ? `Cannot add ${dish.name}: ${dishAddBlockReason(dish, profile.budget, menuStatus?.isOpen)}` : undefined} tabIndex={dishAddBlockReason(dish, profile.budget, menuStatus?.isOpen) ? 0 : undefined}>
+                              <button className="add-dish-button" disabled={shoppingBusy === dish.id || Boolean(dishAddBlockReason(dish, profile.budget, menuStatus?.isOpen))} onClick={() => void addDishToCart(dish.id, dish.name)}>{shoppingBusy === dish.id ? "Adding…" : "Add to cart"}</button>
+                              {dishAddBlockReason(dish, profile.budget, menuStatus?.isOpen) && <span className="add-button-hint" role="tooltip">{dishAddBlockReason(dish, profile.budget, menuStatus?.isOpen)}</span>}
                             </span>
                           </div>
                         </li>
@@ -2051,10 +2128,10 @@ export default function GenieApp() {
                   </label>
                 )}
                 {paymentError && <p className="page-error" role="alert">{paymentError}</p>}
-                <button className="primary-button full-width" disabled={checkoutBusy || !preview.deliveryLocation.hasPin || confirmedLocation !== preview.confirmationId || (preview.requiresAdditionalConfirmation && !highValueConfirmed)} onClick={continueToPayment}>Confirm order & continue to payment</button>
+                <button className="primary-button full-width" disabled={Boolean(cartClosure) || checkoutBusy || !preview.deliveryLocation.hasPin || confirmedLocation !== preview.confirmationId || (preview.requiresAdditionalConfirmation && !highValueConfirmed)} onClick={continueToPayment}>Confirm order & continue to payment</button>
               </div>
             ) : (
-              <div className="checkout-card">{paymentError && <p role="alert">{paymentError}</p>}<p>Your preview is no longer available. Review your active cart again.</p><button className="primary-button" onClick={() => void openOrderReview()}>Refresh order review</button></div>
+              <div className="checkout-card">{paymentError && <p role="alert">{paymentError}</p>}<p>Your preview is no longer available. Review your active cart again.</p><button className="primary-button" disabled={Boolean(cartClosure)} onClick={() => void openOrderReview()}>Refresh order review</button></div>
             )}
           </section>
         )}
@@ -2077,7 +2154,7 @@ export default function GenieApp() {
                   <span>No card number, UPI ID, or banking details will be requested.</span>
                 </CityNotice>
                 {paymentError && <p className="page-error" role="alert">{paymentError}</p>}
-                <button className="primary-button full-width" disabled={checkoutBusy} onClick={() => void completeDemoPayment()}>
+                <button className="primary-button full-width" disabled={Boolean(cartClosure) || checkoutBusy} onClick={() => void completeDemoPayment()}>
                   {checkoutBusy ? "Finishing checkout…" : paymentMethod === "cod" ? "Place order with Cash on Delivery" : "Complete demo payment"}
                 </button>
               </div>
@@ -2109,7 +2186,7 @@ export default function GenieApp() {
                           <button
                             type="button"
                             aria-label={`Increase ${item.name} quantity`}
-                            disabled={cartItemBusy === item.id || item.quantity >= 50}
+                            disabled={Boolean(cartClosure) || cartItemBusy === item.id || item.quantity >= 50}
                             onClick={() => void setCartItemQuantity(item, item.quantity + 1)}
                           >+</button>
                         </div>
@@ -2130,7 +2207,8 @@ export default function GenieApp() {
                 <div className="cart-total"><span>Subtotal</span><strong className={cart.totalAmount > profile.budget ? "cart-over-budget" : undefined}>₹{cart.totalAmount}</strong></div>
                 {cart.totalAmount > profile.budget && <p className="budget-hint cart-budget-warning">Above your default budget of ₹{profile.budget}</p>}
                 {shoppingError && <p className="page-error" role="alert">{shoppingError}</p>}
-                <button className="primary-button full-width drawer-checkout-button" disabled={checkoutBusy} onClick={() => void openOrderReview()}>{checkoutBusy ? "Preparing review…" : "Review order"}</button>
+                {cartClosure && <p className="opening-label">{cart.restaurantName} · {cartClosure}</p>}
+                <button className="primary-button full-width drawer-checkout-button" disabled={Boolean(cartClosure) || checkoutBusy} onClick={() => void openOrderReview()}>{checkoutBusy ? "Preparing review…" : "Review order"}</button>
               </>
             ) : (
               <div className="empty-cart">
@@ -2175,7 +2253,7 @@ export default function GenieApp() {
             onPointerUp={() => { dragOffsetRef.current = null; }}
             onPointerCancel={() => { dragOffsetRef.current = null; }}
           >
-            <button className={`widget-brand widget-brand-trigger${historyOpen ? " history-open" : ""}`} onClick={() => setHistoryOpen((open) => !open)} aria-label={historyOpen ? "Close conversation history" : "Open conversation history"} aria-expanded={historyOpen}>
+            <button className={`widget-brand widget-brand-trigger${historyOpen ? " history-open" : ""}`} onClick={toggleHistory} aria-label={historyOpen ? "Close conversation history" : "Open conversation history"} aria-expanded={historyOpen}>
               <span className="genie-orb"><span className="genie-logo-spark" aria-hidden="true">✦</span><svg className="genie-logo-sidebar" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.25" y="2.5" width="15.5" height="15" rx="3" /><path d="M7.2 2.8v14.4M4.7 6h.1M4.7 9h.1" /></svg></span><span className="widget-brand-copy"><strong>Genie</strong><small>Your Twiggy food assistant</small></span><span className="widget-live-dot" />
             </button>
             <div className="widget-controls">
@@ -2206,8 +2284,8 @@ export default function GenieApp() {
                     {message.suggestions && message.suggestions.length > 0 && (
                       <div className="chat-dish-suggestions">
                         {message.suggestions.map((dish) => (
-                          <button type="button" className="chat-dish-suggestion" key={dish.id} onClick={() => askSuggestionQuantity(dish)}>
-                            <span><strong>{dish.name}</strong><small>{dish.restaurantName} · ₹{dish.price} · ~{dish.etaMinutes} min</small></span>
+                          <button type="button" className="chat-dish-suggestion" disabled={Boolean(closedFor(dish.restaurantId))} key={dish.id} onClick={() => askSuggestionQuantity(dish)}>
+                            <span><strong>{dish.name}</strong><small>{dish.restaurantName} · ₹{dish.price} · {closedFor(dish.restaurantId) ?? `~${dish.etaMinutes} min`}</small></span>
                             <b aria-hidden="true">→</b>
                           </button>
                         ))}
@@ -2220,11 +2298,11 @@ export default function GenieApp() {
                         ) : (
                           <>
                             <div className="chat-quantity-counter">
-                              <button type="button" aria-label="Decrease quantity" disabled={shoppingBusy === message.quantityPrompt.id || (suggestionQuantities[message.quantityPrompt.id] ?? 0) === 0} onClick={() => adjustSuggestionQuantity(message.quantityPrompt!.id, -1)}>−</button>
+                              <button type="button" aria-label="Decrease quantity" disabled={Boolean(closedFor(message.quantityPrompt.restaurantId)) || shoppingBusy === message.quantityPrompt.id || (suggestionQuantities[message.quantityPrompt.id] ?? 0) === 0} onClick={() => adjustSuggestionQuantity(message.quantityPrompt!.id, -1)}>−</button>
                               <strong aria-live="polite">{suggestionQuantities[message.quantityPrompt.id] ?? 0}</strong>
-                              <button type="button" aria-label="Increase quantity" disabled={shoppingBusy === message.quantityPrompt.id} onClick={() => adjustSuggestionQuantity(message.quantityPrompt!.id, 1)}>＋</button>
+                              <button type="button" aria-label="Increase quantity" disabled={Boolean(closedFor(message.quantityPrompt.restaurantId)) || shoppingBusy === message.quantityPrompt.id} onClick={() => adjustSuggestionQuantity(message.quantityPrompt!.id, 1)}>＋</button>
                             </div>
-                            <button type="button" className="primary-button" disabled={shoppingBusy === message.quantityPrompt.id || (suggestionQuantities[message.quantityPrompt.id] ?? 0) < 1} onClick={() => void addSuggestedDish(message.quantityPrompt!, suggestionQuantities[message.quantityPrompt!.id] ?? 0)}>
+                            <button type="button" className="primary-button" disabled={Boolean(closedFor(message.quantityPrompt.restaurantId)) || shoppingBusy === message.quantityPrompt.id || (suggestionQuantities[message.quantityPrompt.id] ?? 0) < 1} onClick={() => void addSuggestedDish(message.quantityPrompt!, suggestionQuantities[message.quantityPrompt!.id] ?? 0)}>
                               {shoppingBusy === message.quantityPrompt.id ? "Adding…" : (suggestionQuantities[message.quantityPrompt.id] ?? 0) < 1 ? "Choose a quantity" : `Add ${suggestionQuantities[message.quantityPrompt.id]} to cart`}
                             </button>
                           </>
@@ -2238,7 +2316,7 @@ export default function GenieApp() {
                           <button
                             type="button"
                             className="primary-button"
-                            disabled={shoppingBusy === message.cartSwitchPrompt.dish.id}
+                            disabled={Boolean(closedFor(message.cartSwitchPrompt.dish.restaurantId)) || shoppingBusy === message.cartSwitchPrompt.dish.id}
                             onClick={() => void addSuggestedDish(
                               message.cartSwitchPrompt!.dish,
                               message.cartSwitchPrompt!.quantity,
@@ -2276,7 +2354,7 @@ export default function GenieApp() {
                     </ul>
                     <div className="chat-order-preview-total"><span>Total</span><strong>₹{preview.totalAmount}</strong></div>
                     <div className="chat-order-preview-actions">
-                      <button type="button" className="primary-button" onClick={() => void openOrderReview()}>
+                      <button type="button" className="primary-button" disabled={Boolean(cartClosure)} onClick={() => void openOrderReview()}>
                         Review and confirm
                       </button>
                       <button type="button" className="secondary-button" disabled={checkoutBusy} onClick={() => void cancelOrderPreview()}>

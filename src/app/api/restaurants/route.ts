@@ -7,6 +7,7 @@ export const runtime = "nodejs";
 
 const querySchema = z.object({
   includeMenus: z.literal("featured").optional(),
+  includeClosed: z.enum(["true", "false"]).transform(value => value === "true").optional(),
   city: z.string().trim().min(1).optional(),
   cuisine: z.string().trim().min(1).optional(),
   q: z.string().trim().min(1).max(120).optional(),

@@ -409,6 +409,8 @@ h1, h2, p { margin-top: 0; }
 .add-dish-button { width: 100%; border: 1px solid #cfe3d3; border-radius: 9px; padding: 8px; background: #f4faf5; color: var(--green-dark); font-size: 10px; font-weight: 750; }
 .add-dish-button:hover:not(:disabled) { background: var(--green-pale); }
 .add-dish-button:disabled { opacity: .5; cursor: not-allowed; }
+.opening-label { font-weight: 700; color: var(--city-accent, #865120); }
+.chat-dish-suggestion:disabled { opacity: .65; cursor: not-allowed; }
 .add-button-tooltip { position: relative; display: inline-flex; cursor: default; }
 .food-tile-copy > .add-button-tooltip { display: flex; width: 100%; }
 .add-button-tooltip > .add-dish-button { cursor: inherit; }

@@ -27,11 +27,10 @@ export function AnimatedCityArtwork({
 }: AnimatedCityArtworkProps) {
   const [frameIndex, setFrameIndex] = useState(-1);
 
+  const canAnimate = animate && frames && frames.length >= 2;
+
   useEffect(() => {
-    if (!animate || !frames || frames.length < 2) {
-      setFrameIndex(-1);
-      return;
-    }
+    if (!canAnimate) return;
 
     const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
     let timer: number | undefined;
@@ -57,9 +56,9 @@ export function AnimatedCityArtwork({
       if (timer !== undefined) window.clearInterval(timer);
       motionPreference.removeEventListener("change", startOrStop);
     };
-  }, [animate, frames]);
+  }, [canAnimate, frames]);
 
-  const source = frameIndex >= 0 && frames?.[frameIndex] ? frames[frameIndex] : fallback;
+  const source = canAnimate ? frames[frameIndex] ?? fallback : fallback;
 
   return (
     <Image

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getAuthenticatedUser } from "@/lib/auth";
+import { getAuthenticatedSession, getAuthenticatedUser } from "@/lib/auth";
 import { accountChanges } from "@/lib/account";
 import { inTransaction, query } from "@/lib/db";
 import { errorResponse, HttpError, readJson } from "@/lib/http";
@@ -33,11 +33,14 @@ async function withDetails(user: { id: string }) {
 
 export async function GET(request: Request): Promise<Response> {
   try {
-    const user = await getAuthenticatedUser(request);
-    if (!user) {
+    const session = await getAuthenticatedSession(request);
+    if (!session) {
       throw new HttpError(401, "A valid bearer token is required.");
     }
-    return NextResponse.json({ user: await withDetails(user) });
+    const response = NextResponse.json({ user: await withDetails(session.user) });
+    response.headers.set("Cache-Control", "private, no-store");
+    if (session.type === "WEB") response.headers.set("X-Twiggy-Session", session.id);
+    return response;
   } catch (error) {
     return errorResponse(error);
   }

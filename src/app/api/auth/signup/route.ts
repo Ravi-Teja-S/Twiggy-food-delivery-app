@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
 import { NextResponse } from "next/server";
-import { createAccessToken } from "@/lib/auth";
+import { createWebSession, isSameOriginMutation, webCookieHeader } from "@/lib/auth";
 import { query } from "@/lib/db";
 import { errorResponse, HttpError, readJson } from "@/lib/http";
 import { signupSchema } from "@/lib/types";
@@ -10,6 +10,7 @@ export const runtime = "nodejs";
 
 export async function POST(request: Request): Promise<Response> {
   try {
+    if (!isSameOriginMutation(request)) throw new HttpError(403, "Cross-site sign-in requests are not allowed.");
     const input = await readJson(request, signupSchema);
     const passwordHash = await bcrypt.hash(input.password, 12);
     const userId = randomUUID();
@@ -36,7 +37,9 @@ export async function POST(request: Request): Promise<Response> {
       throw new Error("Signup insert returned no user.");
     }
 
-    return NextResponse.json({ token: await createAccessToken(user) }, { status: 201 });
+    const response = NextResponse.json({ ok: true }, { status: 201 });
+    response.headers.set("Set-Cookie", webCookieHeader(await createWebSession(user.id)));
+    return response;
   } catch (error) {
     if (
       typeof error === "object" &&

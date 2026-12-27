@@ -13,9 +13,18 @@ The Next.js deployment hosts the UI, JSON APIs, Genie chat stream, and stateless
 
 ## Identity and isolation
 
-- Signup stores a bcrypt password hash and issues a signed JWT. Login verifies the hash and issues the same bearer-token format.
-- `POST /api/eval/token` creates a fresh, random user for each evaluation profile and returns a JWT. This endpoint exists for the challenge harness; it is not intended as unrestricted production account creation.
-- REST and MCP requests resolve the user from `Authorization: Bearer ...`. Commerce functions receive the authenticated user or user ID; cart, order, and chat-session queries scope records by that identity.
+Migration 009 stores a unique SHA-256 digest of each random credential, its owner, type, creation, expiry and optional revocation time. Every protected request joins an active session to its diner. An explicit Authorization header selects MCP and precludes cookie fallback. Without it, REST can use WEB and checks the origin on mutations. Neither transport IDs nor Conversation IDs confer authority.
+
+For a WEB login, `GET /api/profile` returns the public session ID in `X-Twiggy-Session` with caching disabled. The browser keeps that ID in memory and echoes it on `POST /api/auth/logout`, including retries. Sign-out rejects Authorization headers and matches both the HttpOnly credential digest and session ID in one update. A stale tab receives 409 without a cookie change. The ID alone never authorizes a request. Proxy deployments configure `TWIGGY_PUBLIC_ORIGIN` to validate the external origin independently of the internal server hostname.
+
+WEB expires after 30 days and MCP after 12 hours, without renewal. Registered clients exchange email and password at `POST /api/auth/mcp/token` using the browser login password check. The response contains only a new MCP token. Evaluation creates the diner and the same kind of session in one transaction. No JWT exchange or grace period exists. Existing JWT holders must [obtain replacements](README.md#browser-and-assistant-sessions). Existing opaque credentials remain usable until expiry or revocation.
+
+The owner can list active sessions with `GET /api/auth/sessions` and revoke one by ID with `DELETE /api/auth/sessions`. Sign-out revokes just the current browser login. Neither operation deletes saved work or grants Order Approval. For a competition smoke check, run `npm run test:competition` for cookie-free issuance, REST and real MCP ordering, then `npm run test:sessions` for independent clients, rejection of old JWTs and recovery.
+
+- Signup stores a bcrypt password hash and creates a persistent, opaque `WEB` session in an `HttpOnly`, `SameSite=Lax` cookie (`Secure` in production). Login creates the same browser session; sign-out revokes the session and expires the cookie.
+- `POST /api/eval/token` creates a fresh, random user for each evaluation profile and returns an opaque `MCP` bearer credential. This endpoint exists for the challenge harness; it is not intended as unrestricted production account creation.
+- Browser REST requests authenticate with the `WEB` cookie; explicit REST bearer credentials remain supported. Cookie-authenticated mutations require a same-origin request. MCP requests require an explicit bearer header and never authenticate from the browser cookie.
+- Commerce functions receive the authenticated user or user ID; cart, order, and chat-session queries scope records by that identity.
 - The database enforces one active cart per user, references users on commerce records, and stores chat sessions with their owning user.
 - Genie turns and chat confirmations use a PostgreSQL advisory lock scoped to the authenticated user. This serializes turns across chat windows and server instances so two model responses cannot edit the same cart from stale context.
 - `user_shopping_state` stores structured constraints for the user's active shopping cycle. Budget, requested diet, allergens, spice, and ETA constraints are shared across conversations and cleared after order placement. Saved profile diet and allergens remain hard constraints.

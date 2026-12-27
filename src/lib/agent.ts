@@ -1,4 +1,5 @@
-import { searchContextSchema } from "./dish-search";
+import { applyShoppingConstraints, readShoppingConstraints, type ShoppingCycleState } from "./shopping-constraints";
+import { searchContextSchema, type DishDiscoveryInput } from "./dish-search";
 import seedDishes from "../../dishes.json";
 import { parseFollowUp, refineFilters, restaurantReply } from "./follow-up";
 import { randomUUID } from "node:crypto";
@@ -81,6 +82,7 @@ const dishSearchResultSchema = z.object({
 
 function extractDishQueryFromRequest(text: string): string | undefined {
   const ignoredTerms = new Set([
+    "am", "allergic", "allergy", "free", "from", "breakfast", "that", "please", "suggest", "looking", "find",
     "a", "an", "and", "anything", "around", "arrive", "arrives", "as", "at", "below", "bring", "budget",
     "can", "cheap", "deliver", "delivered", "dessert", "dinner", "dish", "dishes", "fast", "food", "for",
     "get", "give", "good", "i", "in", "is", "it", "light", "lunch", "make", "me", "meal", "mild", "min",
@@ -90,16 +92,17 @@ function extractDishQueryFromRequest(text: string): string | undefined {
     "another", "compare", "between", "difference", "which", "favorite", "best", "least", "most", "without",
     "avoid", "less", "oil", "oily", "onion", "onions", "garlic", "kids", "kid", "people", "person",
     "veg", "vegetarian", "vegan", "jain", "nonveg", "non", "no", "peanut", "peanuts", "dairy", "gluten",
-    "egg", "eggs", "soy", "soya", "shellfish", "tree", "nuts", "nut", "rating", "rated", "stars", "eta",
+    "eggs", "soy", "soya", "shellfish", "tree", "nuts", "nut", "rating", "rated", "stars", "eta",
   ]);
   for (const cuisine of catalogCuisineTypes) {
     if (cuisine !== "Biryani") {
       for (const term of normalizeDishSearch(cuisine).split(/\s+/)) ignoredTerms.add(term);
     }
   }
-  const terms = normalizeDishSearch(text)
+  const terms = normalizeDishSearch(text.replace(/\b(?:no|without|avoid|allergic to)\s+eggs?\b|\begg[- ]free\b/gi, ""))
+    .replace(/\bnew delhi\b/g, " ")
     .split(/\s+/)
-    .filter((term) => term && !/^\d+$/.test(term) && !ignoredTerms.has(term));
+    .filter((term) => term && !/^\d+$/.test(term) && !ignoredTerms.has(term) && !canonicalCity(term));
   return terms.length > 0 ? terms.join(" ") : undefined;
 }
 
@@ -112,7 +115,7 @@ function inferCatalogCuisines(text: string): string[] {
   const rules: Array<[string, RegExp]> = [
     ["Biryani", /\b(?:biryani|biriyani|dum rice)\b/i],
     ["Chinese", /\b(?:chinese|noodles?|manchurian|momos?|spring rolls?|chow mein|schezwan|fried rice)\b/i],
-    ["Desserts", /\b(?:dessert|sweet|cake|ice cream|gulab jamun|rasgulla|brownie|pastry)\b/i],
+    ["Desserts", /\b(?:desserts?|sweets?|cake|ice cream|gulab jamun|rasgulla|brownie|pastry)\b/i],
     ["Healthy", /\b(?:healthy|salad|smoothie|light meal|low calorie)\b/i],
     ["North Indian", /\b(?:north indian|roti|chapati|naan|paratha|paneer|chole|chana masala|dal makhani|butter chicken)\b/i],
     ["Seafood", /\b(?:seafood|fish|prawn|shrimp|crab|lobster)\b/i],
@@ -149,14 +152,6 @@ type DishRecommendation = {
   spiceLevel: number;
   etaMinutes: number;
   exactMatch?: boolean | undefined;
-};
-
-type ShoppingCycleState = {
-  budgetLimit?: number;
-  allergens: string[];
-  diet?: AuthenticatedUser["diet"];
-  maxEtaMinutes?: number;
-  spicy?: boolean;
 };
 
 const streamChunkSchema = z.object({
@@ -218,15 +213,27 @@ function normalizeDishSearch(value: string): string {
     .toLowerCase()
     .replace(/biriyani/g, "biryani")
     .replace(/biryanis/g, "biryani")
+    .replace(/\bdosai\b/g, "dosa")
+    .replace(/\bpaneers\b/g, "paneer")
     .replace(/parantha/g, "paratha")
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
 }
 
 function dishMatchesQuery(dishName: string, requestedDish: string): boolean {
-  const normalizedDish = normalizeDishSearch(dishName);
+  const normalizedDish = new Set(normalizeDishSearch(dishName).split(/\s+/));
   const terms = normalizeDishSearch(requestedDish).split(/\s+/).filter(Boolean);
-  return terms.length > 0 && terms.every((term) => normalizedDish.includes(term));
+  return terms.length > 0 && terms.every((term) => normalizedDish.has(term));
+}
+
+function dishFamily(query: string) {
+  return /\b(?:biryani|fried rice|noodles?|dosa|paratha|pizza|burger)\b/.exec(normalizeDishSearch(query))?.[0];
+}
+
+// An alias may change the regional name, but must retain an explicit ingredient.
+function keepsIngredients(query: string, candidate: string) {
+  const ingredients = normalizeDishSearch(query).match(/\b(?:chicken|mutton|egg|paneer|fish|prawn|mushroom|potato|masala)\b/g);
+  return !ingredients || dishMatchesQuery(candidate, ingredients.join(" "));
 }
 
 // Vocabulary only. Availability, prices and safety always come from live tool results.
@@ -288,18 +295,24 @@ export function parseCycleConstraints(text: string): Partial<ShoppingCycleState>
       const match = allergenPattern.exec(normalized);
       if (!match || match.index === undefined) return false;
       const beforeAllergen = normalized.slice(Math.max(0, match.index - 45), match.index);
-      return /\b(?:no|without|avoid|allergic to|allergy to|free of|free from)(?:\s+\w+){0,4}\s*$/i.test(beforeAllergen);
+      return /^[-\s]+free\b/.test(normalized.slice(match.index + match[0].length)) ||
+        /\b(?:no|without|avoid|allergic to|allergy to|free of|free from)(?:\s+\w+){0,4}\s*$/i.test(beforeAllergen);
     })
     .map(([allergen]) => allergen);
   if (detectedAllergens.length > 0) constraints.allergens = detectedAllergens;
 
-  if (/\b(?:i am|i'm|make it|keep it|must be)\s+(?:a\s+)?jain\b|\bjain food\b/i.test(text)) {
+  const dietText = normalized.replace(/\bnon[-\s]?veg(?:etarian)?\b/g, "nonveg");
+  if (/\bjain\b/.test(dietText)) {
     constraints.diet = "jain";
-  } else if (/\b(?:i am|i'm|make it|keep it|must be)\s+(?:a\s+)?vegetarian\b|\bveg(?:etarian)? only\b/i.test(text)) {
+  } else if (/\b(?:veg(?:etarian)?|vegan)\b/.test(dietText)) {
     constraints.diet = "veg";
-  } else if (/\beggetarian\b/i.test(text)) {
+  } else if (/\beggetarian\b/.test(dietText)) {
     constraints.diet = "eggetarian";
+  } else if (/\bnonveg\b/.test(dietText)) {
+    constraints.diet = /\b(?:no|avoid|without)\s+nonveg\b/.test(dietText) ? "veg" : "nonveg";
   }
+  if (/\bvegan\b/.test(dietText)) constraints.vegan = true;
+  else if (constraints.diet === "nonveg" || constraints.diet === "eggetarian") constraints.vegan = false;
 
   const etaMatch = /\b(?:arrive|delivery|delivered|within|in|under)\D{0,18}(\d{1,3})\s*(?:minutes?|mins?)\b/i.exec(text);
   if (etaMatch?.[1]) constraints.maxEtaMinutes = Number(etaMatch[1]);
@@ -313,18 +326,7 @@ async function getShoppingCycleState(userId: string): Promise<ShoppingCycleState
     "SELECT constraints FROM user_shopping_state WHERE user_id = $1",
     [userId],
   );
-  const value = result.rows[0]?.constraints;
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return { allergens: [] };
-  }
-  const state = value as Partial<ShoppingCycleState>;
-  return {
-    allergens: Array.isArray(state.allergens) ? state.allergens.filter((item): item is string => typeof item === "string") : [],
-    ...(typeof state.budgetLimit === "number" ? { budgetLimit: state.budgetLimit } : {}),
-    ...(state.diet === "veg" || state.diet === "jain" || state.diet === "eggetarian" || state.diet === "nonveg" ? { diet: state.diet } : {}),
-    ...(typeof state.maxEtaMinutes === "number" ? { maxEtaMinutes: state.maxEtaMinutes } : {}),
-    ...(typeof state.spicy === "boolean" ? { spicy: state.spicy } : {}),
-  };
+  return readShoppingConstraints(result.rows[0]?.constraints);
 }
 
 async function saveShoppingCycleState(userId: string, state: ShoppingCycleState): Promise<void> {
@@ -334,17 +336,6 @@ async function saveShoppingCycleState(userId: string, state: ShoppingCycleState)
      ON CONFLICT (user_id) DO UPDATE SET constraints = EXCLUDED.constraints, updated_at = now()`,
     [userId, JSON.stringify(state)],
   );
-}
-
-function applyShoppingCycleState(user: AuthenticatedUser, state: ShoppingCycleState): AuthenticatedUser {
-  const dietRank = { nonveg: 0, eggetarian: 1, veg: 2, jain: 3 } as const;
-  const cycleDiet = state.diet;
-  const diet = cycleDiet && dietRank[cycleDiet] > dietRank[user.diet] ? cycleDiet : user.diet;
-  return {
-    ...user,
-    diet,
-    allergens: [...new Set([...user.allergens, ...state.allergens])],
-  };
 }
 
 function getModelMessages(messages: ModelMessage[]) {
@@ -719,7 +710,7 @@ async function runGenieTurnUnlocked(
     allergens: [...new Set([...previousCycle.allergens, ...(detected.allergens ?? [])])],
   };
   if (Object.keys(detected).length > 0) await saveShoppingCycleState(user.id, shoppingCycle);
-  let effectiveUser = applyShoppingCycleState(user, shoppingCycle);
+  let effectiveUser = applyShoppingConstraints(user, shoppingCycle);
 
   if (session.pending_confirmation_id && isExplicitApproval(input.text)) {
     const confirmation = await query<{ total_amount: number; expires_at: Date }>(
@@ -770,7 +761,7 @@ async function runGenieTurnUnlocked(
   if (cartBefore.items.length > 0 && explicitlyStartsOver) {
     await abandonActiveCart(user.id);
     shoppingCycle = { allergens: [] };
-    effectiveUser = applyShoppingCycleState(user, shoppingCycle);
+    effectiveUser = applyShoppingConstraints(user, shoppingCycle);
     cartBefore = await viewCart(user.id);
   }
   if (!input.sessionId && cartBefore.items.length > 0) {
@@ -866,8 +857,12 @@ async function runGenieTurnUnlocked(
   }>();
   const recommendations = new Map<string, DishRecommendation>();
   const loadedMenus = new Map<string, Record<string, unknown>>();
-  const inferredCuisines: string[] = [];
-  let requestedDishQuery = followUp ? undefined : extractDishQueryFromRequest(input.text);
+  const extracted = followUp ? undefined : extractDishQueryFromRequest(input.text);
+  const requestedCuisines = inferCatalogCuisines(input.text);
+  const broadRequest = !followUp && !extracted && isFoodDiscoveryRequest(input.text);
+  const inferredCuisines: string[] = [...requestedCuisines];
+  let requestedDishQuery = extracted;
+  let originalSearch: DishDiscoveryInput | undefined;
   let restaurantSearchCompleted = false;
   let menuSearchCompleted = false;
   const requestedBudget = shoppingCycle.budgetLimit;
@@ -876,6 +871,15 @@ async function runGenieTurnUnlocked(
     restaurantName: string;
     reasons: string[];
   }>();
+  // A later search for a substitute must never redefine the original dish.
+  const matchesRequest = (name: string) => Boolean(requestedDishQuery && keepsIngredients(requestedDishQuery, name) &&
+    [requestedDishQuery, ...(originalSearch?.equivalentNames ?? [])].some(q => dishMatchesQuery(name, q)));
+  const relevantAlternative = (dish: DishRecommendation) => {
+    if (!requestedDishQuery || !dish.cuisine || !inferredCuisines.includes(dish.cuisine)) return false;
+    const family = dishFamily(requestedDishQuery);
+    if (family) return dishMatchesQuery(dish.name, family);
+    return originalSearch?.similarDishes?.some(q => dishMatchesQuery(dish.name, q)) ?? false;
+  };
   const recordMenuResult = (rawResult: Record<string, unknown>, restaurantId: string) => {
     const menuResult = menuResultSchema.safeParse(rawResult);
     const restaurant = searchedRestaurants.get(restaurantId);
@@ -888,7 +892,7 @@ async function runGenieTurnUnlocked(
         restaurantName: restaurant.name,
         cuisine: restaurant.cuisine,
         etaMinutes: restaurant.etaMinutes - restaurant.fastestPrepMinutes + dish.prepMinutes,
-        exactMatch: Boolean(requestedDishQuery && dishMatchesQuery(dish.name, requestedDishQuery)),
+        exactMatch: matchesRequest(dish.name),
       });
     }
   };
@@ -899,7 +903,7 @@ async function runGenieTurnUnlocked(
     restaurantSearchCompleted = true;
     for (const dish of result.data.dishes) {
       if (!dish.orderability.allowed) {
-        if (dish.exactMatch) {
+        if (matchesRequest(dish.name)) {
           blockedExactMatches.set(dish.id, {
             name: dish.name,
             restaurantName: dish.restaurantName,
@@ -910,7 +914,7 @@ async function runGenieTurnUnlocked(
       }
       recommendations.set(dish.id, {
         ...dish,
-        exactMatch: dish.exactMatch,
+        exactMatch: matchesRequest(dish.name),
       });
     }
   };
@@ -992,11 +996,12 @@ async function runGenieTurnUnlocked(
     const safeExactMatches = exactMatches.filter(matchesActiveConstraints);
     const safeAlternatives = [...recommendations.values()].filter((dish) =>
       dish.exactMatch !== true && matchesActiveConstraints(dish) &&
-      inferredCuisines.includes(dish.cuisine ?? ""),
+      relevantAlternative(dish),
     );
     const safeRecommendationPool = hasDishQuery
       ? safeExactMatches.length > 0 ? safeExactMatches : safeAlternatives
-      : [...recommendations.values()].filter(matchesActiveConstraints);
+      : [...recommendations.values()].filter(d => matchesActiveConstraints(d) &&
+        (!requestedCuisines.length || requestedCuisines.includes(d.cuisine ?? "")));
     const rankedSuggestions = getDishRecommendations(safeRecommendationPool, user.budget, recommendationBudget);
     const fallbackText = formatDishRecommendations(safeRecommendationPool, user.budget, recommendationBudget);
     const candidateText = modelContent?.trim();
@@ -1008,7 +1013,7 @@ async function runGenieTurnUnlocked(
     const modelText = truncated || looksIncomplete ? undefined : candidateText;
     const isAlternativePool = hasDishQuery && safeExactMatches.length === 0 && rankedSuggestions.length > 0;
     const noSafeDishResult = hasDishQuery && safeExactMatches.length === 0 && safeRecommendationPool.length === 0;
-    const blockedExactMatch = [...blockedExactMatches.values()][0];
+    const blockedExactMatch = safeExactMatches.length ? undefined : [...blockedExactMatches.values()][0];
     const noSafeBrowseResult = !hasDishQuery && restaurantSearchCompleted &&
       (searchedRestaurants.size === 0 || menuSearchCompleted) && safeRecommendationPool.length === 0;
     const noVerifiedMenuResults = !menuSearchCompleted && (hasDishQuery || isFoodDiscoveryRequest(input.text));
@@ -1037,6 +1042,10 @@ async function runGenieTurnUnlocked(
     if (rankedSuggestions.length && modelText && /^[^\n\r\d₹<>*{}?]{3,140}\?$/u.test(modelText)) {
       text = text.replace(/^Here are a few safe options:\n/, "").replace(/Choose one below to continue\.$/, () => modelText);
     }
+    if (shoppingCycle.vegan && rankedSuggestions.length) {
+      text = "These vegetarian dishes have no listed dairy or egg. I can’t verify every ingredient is vegan.\n" +
+        text.replace("Here are a few safe options:", "Here are the menu matches:");
+    }
     return { text, suggestions: rankedSuggestions.length > 0 ? rankedSuggestions : undefined };
   };
 
@@ -1061,6 +1070,7 @@ async function runGenieTurnUnlocked(
     }
     const filters = followUp.kind === "more" ? context : refineFilters(context, activeSuggestions, followUp);
     if (!filters) return finishReply("I can't lower that limit any further. Which other preference should I change?");
+    originalSearch = filters;
     requestedDishQuery = filters.query;
     inferredCuisines.push(...filters.cuisines);
     const args = followUp.kind === "more" ? { ...filters, cursor: previous.nextCursor } : filters;
@@ -1085,6 +1095,33 @@ async function runGenieTurnUnlocked(
     return finishReply((limits ? "I searched for options " + limits + ". " : "") + reply.text, toolCallCount, reply.suggestions);
   }
 
+  // Meals, dietary requirements and cuisine categories are filters, not dish names.
+  // Continue past blocked pages without changing the diner's search.
+  if (broadRequest) {
+    const cuisines = catalogCuisineTypes.filter(c => requestedCuisines.includes(c));
+    let filters: DishDiscoveryInput = {
+      city: searchCity,
+      cuisines: cuisines.length ? cuisines : [...catalogCuisineTypes],
+      ...(requestedBudget === undefined ? {} : { maxPrice: requestedBudget }),
+      ...(effectiveUser.diet === "veg" || effectiveUser.diet === "jain"
+        ? { vegetarian: true } : {}),
+      ...(shoppingCycle.spicy === undefined ? {} : { spicy: shoppingCycle.spicy }),
+      ...(shoppingCycle.maxEtaMinutes === undefined ? {} : { maxEtaMinutes: shoppingCycle.maxEtaMinutes }),
+    };
+    for (let page = 0; page < 6; page++) {
+      toolCallCount++;
+      emit({ type: "tool_start", name: "search_dishes", arguments: filters });
+      const result = await executeAgentTool("search_dishes", filters, effectiveUser, requestedBudget);
+      emit({ type: "tool_result", name: "search_dishes", result, isError: false });
+      await saveMessage(sessionId, { role: "tool", name: "search_dishes", tool_call_id: randomUUID(), content: JSON.stringify(result) });
+      recordDishSearchResult(result);
+      if (recommendations.size || typeof result.nextCursor !== "string") break;
+      filters = { ...filters, cursor: result.nextCursor };
+    }
+    const reply = buildRecommendationReply();
+    return finishReply(reply.text, toolCallCount, reply.suggestions);
+  }
+
   for (let turn = 0; turn < 6; turn += 1) {
     const response = await readSarvamStream(
       [{ role: "system", content: systemPrompt(effectiveUser, shoppingCycle, searchCity) }, ...messages],
@@ -1104,7 +1141,7 @@ async function runGenieTurnUnlocked(
             city: searchCity,
             cuisines: inferCatalogCuisines(input.text).length > 0 ? inferCatalogCuisines(input.text) : [...catalogCuisineTypes],
             ...(requestedDishQuery ? { query: requestedDishQuery } : {}),
-            ...( /\b(?:veg|vegetarian|vegan)\b/i.test(input.text) ? { vegetarian: true } : {}),
+            ...(effectiveUser.diet === "veg" || effectiveUser.diet === "jain" ? { vegetarian: true } : {}),
             ...(shoppingCycle.spicy === undefined ? {} : { spicy: shoppingCycle.spicy }),
             ...(shoppingCycle.maxEtaMinutes === undefined ? {} : { maxEtaMinutes: shoppingCycle.maxEtaMinutes }),
           };
@@ -1139,7 +1176,9 @@ async function runGenieTurnUnlocked(
       } catch {
         parsedArguments = {};
       }
-      emit({ type: "tool_start", name: call.name, arguments: parsedArguments });
+      // Report the actual dish filters after applying the city, aliases and cycle constraints.
+      const startTool = () => emit({ type: "tool_start", name: call.name, arguments: parsedArguments });
+      if (call.name !== "search_dishes") startTool();
       let toolResult: Record<string, unknown>;
       let isError = false;
 
@@ -1159,15 +1198,28 @@ async function runGenieTurnUnlocked(
           if ((toolName === "add_to_cart" || toolName === "replace_cart_item") && !sameCity(searchCity, user.city)) {
             throw new HttpError(409, `Orders can only be delivered within one city. Your Delivery City is ${user.city}; ${searchCity} results are browse-only until you change your delivery city and confirm an address in profile settings.`);
           }
-          if (toolName === "search_dishes" && typeof parsedArguments === "object" && parsedArguments !== null) {
-            const args = toolInputSchemas.search_dishes.parse(parsedArguments);
-            // Sarvam understands the whole utterance. Do not overwrite its dish
-            // name with leftover words from the English fallback parser.
-            requestedDishQuery = args.query;
-            const cuisines = args.cuisines ?? [...catalogCuisineTypes];
-            for (const cuisine of cuisines) {
-              if (!inferredCuisines.includes(cuisine)) inferredCuisines.push(cuisine);
+          if (toolName === "search_dishes") {
+            const parsed = toolInputSchemas.search_dishes.safeParse(parsedArguments);
+            if (!parsed.success) {
+              startTool();
+              throw parsed.error;
             }
+            const args = parsed.data;
+            if (!originalSearch) {
+              // Preserve explicit dish families even when the model broadens its query.
+              const family = extracted && dishFamily(extracted);
+              const broadened = extracted && family && (!args.query || dishFamily(args.query) !== family ||
+                !keepsIngredients(extracted, args.query));
+              requestedDishQuery = broadened ? extracted : args.query ?? extracted;
+              if (requestedDishQuery && args.equivalentNames) {
+                const query = requestedDishQuery;
+                args.equivalentNames = args.equivalentNames.filter(name =>
+                  keepsIngredients(query, name) && (!broadened || dishFamily(name) === family));
+              }
+              if (!inferredCuisines.length) inferredCuisines.push(...(args.cuisines ?? []));
+              originalSearch = args;
+            }
+            const cuisines = args.cuisines ?? [...catalogCuisineTypes];
             parsedArguments = {
               ...args,
               cuisines,
@@ -1179,6 +1231,7 @@ async function runGenieTurnUnlocked(
                   : shoppingCycle.maxEtaMinutes,
               }),
             };
+            startTool();
           }
           if (toolName === "search_restaurants" && typeof parsedArguments === "object" && parsedArguments !== null) {
             const args = toolInputSchemas.search_restaurants.parse(parsedArguments);
@@ -1189,7 +1242,7 @@ async function runGenieTurnUnlocked(
             if (requestedCuisine && !matchedCuisine) {
               throw new HttpError(400, `Choose a Cuisine value from the catalog: ${catalogCuisineTypes.join(", ")}.`);
             }
-            if (matchedCuisine && !inferredCuisines.includes(matchedCuisine)) {
+            if (matchedCuisine && !requestedCuisines.length && !inferredCuisines.includes(matchedCuisine)) {
               inferredCuisines.push(matchedCuisine);
             }
             parsedArguments = {

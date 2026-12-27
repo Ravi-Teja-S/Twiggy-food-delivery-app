@@ -1,3 +1,5 @@
+import { applyShoppingConstraints, readShoppingConstraints } from "./shopping-constraints";
+import { restaurantHours } from "./restaurant-hours";
 import { catalogCuisineTypes, searchContextSchema, type DishDiscoveryInput } from "./dish-search";
 import { createHash, randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
@@ -71,32 +73,6 @@ type OrderRow = {
   cancelled_at: Date | null;
 };
 
-type ShoppingConstraints = {
-  budgetLimit?: number;
-  allergens: string[];
-  diet?: AuthenticatedUser["diet"];
-  maxEtaMinutes?: number;
-  spicy?: boolean;
-};
-
-function readShoppingConstraints(value: unknown): ShoppingConstraints {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return { allergens: [] };
-  const state = value as Partial<ShoppingConstraints>;
-  return {
-    allergens: Array.isArray(state.allergens) ? state.allergens.filter((item): item is string => typeof item === "string") : [],
-    ...(typeof state.budgetLimit === "number" ? { budgetLimit: state.budgetLimit } : {}),
-    ...(state.diet === "veg" || state.diet === "jain" || state.diet === "eggetarian" || state.diet === "nonveg" ? { diet: state.diet } : {}),
-    ...(typeof state.maxEtaMinutes === "number" ? { maxEtaMinutes: state.maxEtaMinutes } : {}),
-    ...(typeof state.spicy === "boolean" ? { spicy: state.spicy } : {}),
-  };
-}
-
-function applyShoppingConstraints(user: AuthenticatedUser, state: ShoppingConstraints): AuthenticatedUser {
-  const rank = { nonveg: 0, eggetarian: 1, veg: 2, jain: 3 } as const;
-  const diet = state.diet && rank[state.diet] > rank[user.diet] ? state.diet : user.diet;
-  return { ...user, diet, allergens: [...new Set([...user.allergens, ...state.allergens])] };
-}
-
 function stricterBudget(requestedBudget: number | undefined, cycleBudget: number | undefined): number | undefined {
   if (requestedBudget === undefined) return cycleBudget;
   if (cycleBudget === undefined) return requestedBudget;
@@ -135,40 +111,7 @@ function mapDish(row: DishRow): Dish {
 }
 
 function restaurantIsOpen(restaurant: Pick<Restaurant, "isOpen" | "openHours">): boolean {
-  if (!restaurant.isOpen) {
-    return false;
-  }
-  const [opensAt, closesAt] = restaurant.openHours.split("-");
-  if (!opensAt || !closesAt) {
-    return false;
-  }
-  const time = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Kolkata",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(new Date());
-  const toMinutes = (value: string): number | null => {
-    const match = /^(\d{2}):(\d{2})$/.exec(value);
-    if (!match) {
-      return null;
-    }
-    const hours = Number(match[1]);
-    const minutes = Number(match[2]);
-    if (hours > 23 || minutes > 59) {
-      return null;
-    }
-    return hours * 60 + minutes;
-  };
-  const currentMinutes = toMinutes(time);
-  const openingMinutes = toMinutes(opensAt);
-  const closingMinutes = toMinutes(closesAt);
-  if (currentMinutes === null || openingMinutes === null || closingMinutes === null) {
-    return false;
-  }
-  return openingMinutes <= closingMinutes
-    ? currentMinutes >= openingMinutes && currentMinutes < closingMinutes
-    : currentMinutes >= openingMinutes || currentMinutes < closingMinutes;
+  return restaurantHours(restaurant).isOpen;
 }
 
 async function findRestaurantById(id: string, client?: PoolClient): Promise<Restaurant | null> {
@@ -190,7 +133,7 @@ export async function getRestaurantDetails(restaurantId: string) {
     cuisine: restaurant.cuisine,
     description: restaurant.description,
     rating: restaurant.rating,
-    isOpen: restaurantIsOpen(restaurant),
+    ...restaurantHours(restaurant),
     openHours: restaurant.openHours,
   };
 }
@@ -308,6 +251,7 @@ export async function cancelActiveCartAndPreview(userId: string): Promise<Cart> 
 export async function searchRestaurants(
   profile: AuthenticatedUser,
   input: {
+    includeClosed?: boolean | undefined;
     city?: string | undefined;
     cuisine?: string | undefined;
     query?: string | undefined;
@@ -351,7 +295,7 @@ export async function searchRestaurants(
   );
   const restaurants = restaurantResult.rows
     .map(mapRestaurant)
-    .filter(restaurantIsOpen);
+    .filter(r => input.includeClosed || restaurantIsOpen(r));
   if (restaurants.length === 0) {
     return [];
   }
@@ -408,6 +352,8 @@ export async function searchRestaurants(
     cuisine: string;
     rating: number;
     isOpen: boolean;
+    closedLabel?: string | null;
+    nextChangeAt?: number | null;
     priceBand: number;
     fastestPrepMinutes: number;
     travelMinutes: number;
@@ -428,7 +374,7 @@ export async function searchRestaurants(
       city: restaurant.city,
       cuisine: restaurant.cuisine,
       rating: restaurant.rating,
-      isOpen: restaurant.isOpen,
+      ...(input.includeClosed ? restaurantHours(restaurant) : { isOpen: true }),
       priceBand: restaurant.priceBand,
       fastestPrepMinutes,
       travelMinutes: estimate.minutes,
@@ -437,7 +383,7 @@ export async function searchRestaurants(
     });
   }
 
-  return results.sort((left, right) => left.etaMinutes - right.etaMinutes || right.rating - left.rating);
+  return results.sort((left, right) => Number(right.isOpen) - Number(left.isOpen) || left.etaMinutes - right.etaMinutes || right.rating - left.rating);
 }
 
 export async function getFeaturedMenus(
@@ -445,7 +391,7 @@ export async function getFeaturedMenus(
   profile: AuthenticatedUser,
 ) {
   const featured = [...restaurants]
-    .sort((a, b) => b.rating - a.rating || a.etaMinutes - b.etaMinutes)
+    .sort((a, b) => Number(b.isOpen) - Number(a.isOpen) || b.rating - a.rating || a.etaMinutes - b.etaMinutes)
     .slice(0, 24);
   if (!featured.length) return [];
 

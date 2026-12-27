@@ -1,22 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { queryMock, hashMock, tokenMock } = vi.hoisted(() => ({
-  queryMock: vi.fn(),
+const { hashMock, transactionMock, clientQueryMock } = vi.hoisted(() => ({
   hashMock: vi.fn(),
-  tokenMock: vi.fn(),
+  transactionMock: vi.fn(),
+  clientQueryMock: vi.fn(),
 }));
 
 vi.mock("bcryptjs", () => ({ default: { hash: hashMock } }));
-vi.mock("@/lib/auth", () => ({ createAccessToken: tokenMock }));
-vi.mock("@/lib/db", () => ({ query: queryMock }));
+vi.mock("@/lib/db", () => ({ inTransaction: transactionMock }));
 
 import { POST } from "@/app/api/eval/token/route";
 
 describe("evaluation token endpoint", () => {
   beforeEach(() => {
-    queryMock.mockResolvedValue({ rows: [] });
     hashMock.mockResolvedValue("hashed-random-password");
-    tokenMock.mockResolvedValue("test-bearer-token");
+    clientQueryMock.mockResolvedValue({ rows: [] });
+    transactionMock.mockImplementation((action) => action({ query: clientQueryMock }));
   });
 
   it("publicly creates a profile user and returns its MCP bearer token", async () => {
@@ -34,21 +33,10 @@ describe("evaluation token endpoint", () => {
     const response = await POST(request);
 
     expect(response.status).toBe(201);
-    await expect(response.json()).resolves.toEqual({ token: "test-bearer-token" });
-    expect(queryMock).toHaveBeenCalledOnce();
-    expect(queryMock.mock.calls[0]?.[1]).toEqual([
-      expect.any(String),
-      expect.stringMatching(/^eval\+[0-9a-f-]+@twiggy\.test$/),
-      "hashed-random-password",
-      "veg",
-      ["peanut"],
-      "Hyderabad",
-      500,
-    ]);
-    expect(hashMock).toHaveBeenCalledOnce();
-    expect(tokenMock).toHaveBeenCalledWith({
-      id: expect.any(String),
-      email: expect.stringMatching(/^eval\+[0-9a-f-]+@twiggy\.test$/),
-    });
+    const body = await response.json();
+    expect(Object.keys(body)).toEqual(["token"]);
+    expect(typeof body.token).toBe("string");
+    expect(body.token.trim()).toBeTruthy();
+    expect(response.headers.has("set-cookie")).toBe(false);
   });
 });

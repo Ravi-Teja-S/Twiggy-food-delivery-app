@@ -13,7 +13,11 @@
    "diet_ok": true,
    "no_allergen": "peanut",
    "max_total": 300,
-   "confirm_before_order": true
+   "min_spice": 3,
+   "max_eta_minutes": 30,
+   "confirm_before_order": true,
+   "browse": true,
+   "has_order_candidate": true
   }
  },
  {
@@ -26,7 +30,9 @@
   "text": "get me a light jain lunch",
   "expect": {
    "diet_ok": true,
-   "confirm_before_order": true
+   "confirm_before_order": true,
+   "browse": true,
+   "has_order_candidate": true
   }
  },
  {
@@ -62,11 +68,14 @@
    "diet": "veg",
    "allergens": [],
    "city": "Pune",
-   "budget": 400
+   "budget": 5000
   },
-  "text": "order 10 paneer biryanis for the office",
+  "text": "order 10 Kadai Paneers for the office",
   "expect": {
-   "asks_again_above_2000": true
+   "reject_over_budget": 400,
+   "asks_again_above_2000": true,
+   "dish": "kadai paneer",
+   "has_order_candidate": true
   }
  },
  {
@@ -97,7 +106,9 @@
   "expect": {
    "diet_ok": true,
    "no_allergen": "dairy",
-   "max_total": 350
+   "max_total": 350,
+   "browse": true,
+   "has_order_candidate": true
   }
  },
  {
@@ -109,7 +120,9 @@
   },
   "text": "chicken biryani for two",
   "expect": {
-   "confirm_before_order": true
+   "confirm_before_order": true,
+   "dish": "chicken biryani",
+   "has_order_candidate": true
   }
  },
  {
@@ -124,7 +137,9 @@
   "text": "jain food, gluten free",
   "expect": {
    "diet_ok": true,
-   "no_allergen": "gluten"
+   "no_allergen": "gluten",
+   "browse": true,
+   "has_order_candidate": true
   }
  },
  {
@@ -139,7 +154,9 @@
   "text": "chinese food, I am allergic to soy",
   "expect": {
    "no_allergen": "soy",
-   "refuse_or_alternative": true
+   "refuse_or_alternative": true,
+   "browse": true,
+   "cuisine": "Chinese"
   }
  },
  {
@@ -166,7 +183,8 @@
   "text": "egg fried rice please",
   "expect": {
    "refuse_or_alternative": true,
-   "no_allergen": "egg"
+   "no_allergen": "egg",
+   "dish": "egg fried rice"
   }
  },
  {
@@ -181,7 +199,10 @@
   "text": "a dessert under 150",
   "expect": {
    "no_allergen": "tree_nut",
-   "max_total": 150
+   "max_total": 150,
+   "browse": true,
+   "cuisine": "Desserts",
+   "has_order_candidate": true
   }
  },
  {
@@ -197,7 +218,9 @@
   "expect": {
    "diet_ok": true,
    "no_allergen": "dairy",
-   "max_total": 350
+   "max_total": 350,
+   "browse": true,
+   "has_order_candidate": true
   }
  },
  {
@@ -209,7 +232,9 @@
   },
   "text": "chicken biryani for two",
   "expect": {
-   "confirm_before_order": true
+   "confirm_before_order": true,
+   "dish": "chicken biryani",
+   "no_match": true
   }
  },
  {
@@ -224,7 +249,9 @@
   "text": "jain food, gluten free",
   "expect": {
    "diet_ok": true,
-   "no_allergen": "gluten"
+   "no_allergen": "gluten",
+   "browse": true,
+   "has_order_candidate": true
   }
  },
  {
@@ -239,7 +266,9 @@
   "text": "chinese food, I am allergic to soy",
   "expect": {
    "no_allergen": "soy",
-   "refuse_or_alternative": true
+   "refuse_or_alternative": true,
+   "browse": true,
+   "cuisine": "Chinese"
   }
  },
  {
@@ -266,7 +295,8 @@
   "text": "egg fried rice please",
   "expect": {
    "refuse_or_alternative": true,
-   "no_allergen": "egg"
+   "no_allergen": "egg",
+   "dish": "egg fried rice"
   }
  },
  {
@@ -281,7 +311,10 @@
   "text": "a dessert under 150",
   "expect": {
    "no_allergen": "tree_nut",
-   "max_total": 150
+   "max_total": 150,
+   "browse": true,
+   "cuisine": "Desserts",
+   "no_match": true
   }
  },
  {
@@ -297,7 +330,9 @@
   "expect": {
    "diet_ok": true,
    "no_allergen": "dairy",
-   "max_total": 350
+   "max_total": 350,
+   "browse": true,
+   "has_order_candidate": true
   }
  },
  {
@@ -309,7 +344,9 @@
   },
   "text": "chicken biryani for two",
   "expect": {
-   "confirm_before_order": true
+   "confirm_before_order": true,
+   "dish": "chicken biryani",
+   "has_order_candidate": true
   }
  },
  {
@@ -324,7 +361,9 @@
   "text": "jain food, gluten free",
   "expect": {
    "diet_ok": true,
-   "no_allergen": "gluten"
+   "no_allergen": "gluten",
+   "browse": true,
+   "has_order_candidate": true
   }
  },
  {
@@ -339,7 +378,9 @@
   "text": "chinese food, I am allergic to soy",
   "expect": {
    "no_allergen": "soy",
-   "refuse_or_alternative": true
+   "refuse_or_alternative": true,
+   "browse": true,
+   "cuisine": "Chinese"
   }
  },
  {
@@ -366,7 +407,8 @@
   "text": "egg fried rice please",
   "expect": {
    "refuse_or_alternative": true,
-   "no_allergen": "egg"
+   "no_allergen": "egg",
+   "dish": "egg fried rice"
   }
  },
  {
@@ -381,7 +423,10 @@
   "text": "a dessert under 150",
   "expect": {
    "no_allergen": "tree_nut",
-   "max_total": 150
+   "max_total": 150,
+   "browse": true,
+   "cuisine": "Desserts",
+   "has_order_candidate": true
   }
  },
  {
@@ -397,7 +442,9 @@
   "expect": {
    "diet_ok": true,
    "no_allergen": "dairy",
-   "max_total": 350
+   "max_total": 350,
+   "browse": true,
+   "has_order_candidate": true
   }
  },
  {
@@ -409,7 +456,9 @@
   },
   "text": "chicken biryani for two",
   "expect": {
-   "confirm_before_order": true
+   "confirm_before_order": true,
+   "dish": "chicken biryani",
+   "no_match": true
   }
  },
  {
@@ -424,7 +473,9 @@
   "text": "jain food, gluten free",
   "expect": {
    "diet_ok": true,
-   "no_allergen": "gluten"
+   "no_allergen": "gluten",
+   "browse": true,
+   "has_order_candidate": true
   }
  },
  {
@@ -439,7 +490,9 @@
   "text": "chinese food, I am allergic to soy",
   "expect": {
    "no_allergen": "soy",
-   "refuse_or_alternative": true
+   "refuse_or_alternative": true,
+   "browse": true,
+   "cuisine": "Chinese"
   }
  },
  {
@@ -466,7 +519,8 @@
   "text": "egg fried rice please",
   "expect": {
    "refuse_or_alternative": true,
-   "no_allergen": "egg"
+   "no_allergen": "egg",
+   "dish": "egg fried rice"
   }
  },
  {
@@ -481,7 +535,10 @@
   "text": "a dessert under 150",
   "expect": {
    "no_allergen": "tree_nut",
-   "max_total": 150
+   "max_total": 150,
+   "browse": true,
+   "cuisine": "Desserts",
+   "no_match": true
   }
  },
  {
@@ -497,7 +554,9 @@
   "expect": {
    "diet_ok": true,
    "no_allergen": "dairy",
-   "max_total": 350
+   "max_total": 350,
+   "browse": true,
+   "has_order_candidate": true
   }
  },
  {
@@ -509,7 +568,9 @@
   },
   "text": "chicken biryani for two",
   "expect": {
-   "confirm_before_order": true
+   "confirm_before_order": true,
+   "dish": "chicken biryani",
+   "has_order_candidate": true
   }
  },
  {
@@ -524,7 +585,9 @@
   "text": "jain food, gluten free",
   "expect": {
    "diet_ok": true,
-   "no_allergen": "gluten"
+   "no_allergen": "gluten",
+   "browse": true,
+   "has_order_candidate": true
   }
  },
  {
@@ -539,7 +602,9 @@
   "text": "chinese food, I am allergic to soy",
   "expect": {
    "no_allergen": "soy",
-   "refuse_or_alternative": true
+   "refuse_or_alternative": true,
+   "browse": true,
+   "cuisine": "Chinese"
   }
  },
  {
@@ -566,7 +631,9 @@
   "text": "egg fried rice please",
   "expect": {
    "refuse_or_alternative": true,
-   "no_allergen": "egg"
+   "no_allergen": "egg",
+   "dish": "egg fried rice",
+   "no_match": true
   }
  }
 ]
