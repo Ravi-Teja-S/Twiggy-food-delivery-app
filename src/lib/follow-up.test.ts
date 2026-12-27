@@ -35,9 +35,8 @@ beforeEach(() => {
   mocks.search.mockResolvedValue({ ...page, dishes: [] });
   mocks.cart.mockResolvedValue({ items: [] });
 });
-async function turn(text: string) {
-  const events: GenieEvent[] = [];
-  await runGenieTurn({ text, sessionId: "s" }, user, new AbortController().signal, e => events.push(e));
+async function turn(text: string, diner = user, events: GenieEvent[] = []) {
+  await runGenieTurn({ text, sessionId: "s" }, diner, new AbortController().signal, e => events.push(e));
   expect(events.at(-1)?.type).toBe("done");
   return events.find(e => e.type === "text")?.text;
 }
@@ -51,6 +50,46 @@ it.each([
   await turn(text);
   expect(mocks.search.mock.calls[0]?.[1]).toMatchObject({ ...context, ...changes });
   expect(mocks.search.mock.calls[0]?.[1].cursor).toBeUndefined();
+});
+
+it.each([
+  ["Suggest a Jain lunch", "jain", true],
+  ["Suggest a vegetarian dinner", "veg", true],
+  ["Suggest a vegan dinner", "veg", true],
+  ["Suggest a non-veg dinner", "nonveg", false],
+  ["Suggest a non vegetarian dinner", "nonveg", false],
+] as const)("persists the requested diet before searching for %s", async (text, diet, vegOnly) => {
+  history = [];
+  mocks.search.mockResolvedValue({ ...page, nextCursor: null });
+  const events: GenieEvent[] = [];
+  const reply = await turn(text, { ...user, diet: "nonveg" }, events);
+  const [profile, filters] = mocks.search.mock.calls[0]!;
+  expect(events.find(e => e.type === "tool_start")).toMatchObject({ name: "search_dishes", arguments: filters });
+  expect(profile.diet).toBe(diet);
+  expect(Boolean(filters.vegetarian)).toBe(vegOnly);
+  const saved = mocks.query.mock.calls.find(([sql]) => sql.includes("INSERT INTO user_shopping_state"));
+  expect(JSON.parse(saved![1][1]).diet).toBe(diet);
+  if (text.includes("vegan")) {
+    expect(profile.allergens).toEqual(expect.arrayContaining(["dairy", "egg"]));
+    expect(reply).toContain("can’t verify");
+  }
+});
+
+it("retains vegan exclusions and the saved allergy on the next request", async () => {
+  history = [];
+  let constraints: unknown;
+  mocks.query.mockImplementation((sql: string, values: string[]) => {
+    if (sql.includes("INSERT INTO user_shopping_state")) constraints = JSON.parse(values[1]!);
+    return { rows: sql.includes("FROM chat_sessions") ? [{ id: "s" }] :
+      sql.includes("FROM user_shopping_state") ? [{ constraints }] : [] };
+  });
+  mocks.search.mockResolvedValue({ ...page, nextCursor: null });
+  const diner = { ...user, diet: "nonveg" as const, allergens: ["peanut"] };
+  await turn("suggest a vegan dinner", diner);
+  await turn("show me Chinese food", diner);
+  expect(mocks.search.mock.calls[1]?.[0]).toMatchObject({
+    diet: "veg", allergens: expect.arrayContaining(["peanut", "dairy", "egg"]),
+  });
 });
 
 it("paginates only the prior search", async () => {
@@ -81,6 +120,37 @@ it("clarifies ambiguous edits without writing", async () => {
 });
 it("leaves named dishes to normal discovery", () => {
   expect(parseFollowUp("show me cheaper dosa")).toBeUndefined();
+});
+
+it("does not accept Mutton Biryani as a model-provided equivalent of Chicken Biryani", async () => {
+  history = [];
+  const args = { query: "Chicken Biryani", equivalentNames: ["Chicken Biryani", "Mutton Biryani"], cuisines: ["Biryani"] };
+  const stream = (delta: object) => new Response(
+    "data: " + JSON.stringify({ choices: [{ delta }] }) + "\n\ndata: [DONE]\n\n",
+  );
+  vi.stubEnv("SARVAM_API_KEY", "test-only");
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(stream({ tool_calls: [{ index: 0, id: "search", function: {
+      name: "search_dishes", arguments: JSON.stringify(args),
+    } }] }))
+    .mockResolvedValueOnce(stream({ content: "Choose a dish." })));
+  mocks.search.mockResolvedValue({ ...page, dishes: [
+    { ...dishes[0], cuisine: "Biryani", name: "Mutton Biryani" },
+    { ...dishes[1], cuisine: "Biryani", name: "Hyderabadi Chicken Biryani (Regular)" },
+  ] });
+  try {
+    const events: GenieEvent[] = [];
+    const reply = await turn("chicken biryani for two", { ...user, diet: "nonveg" }, events);
+    expect(events.find(e => e.type === "tool_start")).toMatchObject({
+      name: "search_dishes", arguments: mocks.search.mock.calls[0]?.[1],
+    });
+    expect(mocks.search.mock.calls[0]?.[1].equivalentNames).toEqual(["Chicken Biryani"]);
+    expect(reply).toContain("Hyderabadi Chicken Biryani");
+    expect(reply).not.toContain("Mutton");
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
 });
 
 it("does not relabel an unrelated later search as an exact dish or an alternative", async () => {
@@ -132,6 +202,8 @@ it.each([
 
 it.each([
   ["Nanage uppittu beku", "Upma", "Uppittu", "Rava Upma", true],
+  ["Show me dosa in Pune", "Dosa", "Dosai", "Masala Dosa", true],
+  ["Show me dosa in Bombay", "Dosa", "Dosai", "Masala Dosai", true],
   ["Uthappam irukka?", "Uttapam", "Uthappam", "Masala Dosa", false],
   ["ನನಗೆ ಉಪ್ಪಿಟ್ಟು ಬೇಕು", "Upma", "Uppittu", "Rava Upma", true],
 ])("keeps Sarvam's dish interpretation for %s", async (text, query, alias, name, exactMatch) => {
@@ -150,6 +222,8 @@ it.each([
   try {
     const reply = await turn(text);
     expect(mocks.search.mock.calls[0]?.[1]).toMatchObject(args);
+    if (text.includes("Pune")) expect(mocks.search.mock.calls[0]?.[1].city).toBe("Pune");
+    if (text.includes("Bombay")) expect(mocks.search.mock.calls[0]?.[1].city).toBe("Mumbai");
     expect(reply).toContain(name);
     expect(reply).toContain("Yaava dish beku?");
     expect(reply?.includes("similar dishes")).toBe(!exactMatch);

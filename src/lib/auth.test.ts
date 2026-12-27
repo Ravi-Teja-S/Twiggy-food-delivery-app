@@ -3,7 +3,27 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const { queryMock } = vi.hoisted(() => ({ queryMock: vi.fn() }));
 vi.mock("@/lib/db", () => ({ query: queryMock }));
 
-import { getAuthenticatedUser, webCookieHeader } from "@/lib/auth";
+import { getAuthenticatedUser, isSameOriginMutation, webCookieHeader } from "@/lib/auth";
+
+describe("proxy origin checks", () => {
+  it.each([
+    ["https://shop.example", "same-origin", true],
+    ["https://shop.example", "cross-site", false],
+    ["https://shop.example.evil.test", "same-origin", false],
+    ["https://shop.example:8443", "same-origin", false],
+    ["http://localhost:3000", "same-origin", false],
+    ["null", "same-origin", false],
+  ] as const)("validates %s (%s) against the public origin", (origin, site, allowed) => {
+    vi.stubEnv("TWIGGY_PUBLIC_ORIGIN", "https://shop.example");
+    try {
+      expect(isSameOriginMutation(new Request("http://localhost:3000/api/cart", {
+        method: "POST", headers: { origin, "sec-fetch-site": site, "x-forwarded-host": "shop.example.evil.test" },
+      }))).toBe(allowed);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
 
 describe("browser session authentication", () => {
   beforeEach(() => {

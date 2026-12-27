@@ -69,14 +69,16 @@ export async function revokeSession(ownerId: string, sessionId: string): Promise
   return result.rowCount === 1;
 }
 
-export async function revokeWebSession(request: Request): Promise<void> {
+export async function revokeWebSession(request: Request, sessionId: string): Promise<boolean> {
   const credential = cookieValue(request, WEB_COOKIE_NAME);
-  if (!credential) return;
-  await query(
-    `UPDATE auth_sessions SET revoked_at = now()
-     WHERE credential_digest = $1 AND session_type = 'WEB' AND revoked_at IS NULL`,
-    [credentialDigest(credential)],
+  if (!credential) return false;
+  // A retry after a lost response may find this exact session already revoked.
+  const result = await query(
+    `UPDATE auth_sessions SET revoked_at = COALESCE(revoked_at, now())
+     WHERE credential_digest = $1 AND session_type = 'WEB' AND id::text = $2`,
+    [credentialDigest(credential), sessionId],
   );
+  return result.rowCount === 1;
 }
 
 export function webCookieHeader(credential: string, secure = process.env.NODE_ENV === "production"): string {
@@ -106,7 +108,16 @@ export function isSameOriginMutation(request: Request): boolean {
   const fetchSite = request.headers.get("sec-fetch-site");
   if (fetchSite && fetchSite !== "same-origin") return false;
   const origin = request.headers.get("origin");
-  if (origin) return origin === new URL(request.url).origin;
+  const configured = process.env.TWIGGY_PUBLIC_ORIGIN;
+  if (configured) {
+    // Never infer a trusted origin from client-supplied forwarding headers.
+    if (!URL.canParse(configured)) return false;
+    const url = new URL(configured);
+    if (!["https:", "http:"].includes(url.protocol) ||
+        (configured !== url.origin && configured !== url.origin + "/")) return false;
+    return origin === url.origin;
+  }
+  if (origin !== null) return origin === new URL(request.url).origin;
   return fetchSite === "same-origin";
 }
 
@@ -114,6 +125,10 @@ export async function getAuthenticatedUser(
   request: Request,
   options: { allowWebCookie?: boolean } = {},
 ): Promise<AuthenticatedUser | null> {
+  return (await getAuthenticatedSession(request, options))?.user ?? null;
+}
+
+export async function getAuthenticatedSession(request: Request, options: { allowWebCookie?: boolean } = {}) {
   const authorization = request.headers.get("authorization");
   const type = authorization === null ? "WEB" : "MCP";
   let credential: string | null;
@@ -128,8 +143,8 @@ export async function getAuthenticatedUser(
     credential = cookieValue(request, WEB_COOKIE_NAME);
   }
   if (!credential) return null;
-  const result = await query<UserRow>(
-    `SELECT u.id, u.email, u.diet, u.allergens, u.city, u.address, u.default_budget, u.latitude, u.longitude
+  const result = await query<UserRow & { session_id: string }>(
+    `SELECT s.id AS session_id, u.id, u.email, u.diet, u.allergens, u.city, u.address, u.default_budget, u.latitude, u.longitude
      FROM auth_sessions s JOIN users u ON u.id = s.user_id
      WHERE s.credential_digest = $1 AND s.session_type = $2
        AND s.revoked_at IS NULL AND s.expires_at > now()`,
@@ -139,7 +154,7 @@ export async function getAuthenticatedUser(
   // A different tab may have replaced the cookie. This hint can only reject a mismatch.
   const expectedDiner = request.headers.get("x-twiggy-diner");
   if (type === "WEB" && expectedDiner !== null && expectedDiner !== row?.id) return null;
-  return row ? userFromRow(row) : null;
+  return row ? { user: userFromRow(row), type, id: row.session_id } : null;
 }
 
 function userFromRow(row: UserRow): AuthenticatedUser {

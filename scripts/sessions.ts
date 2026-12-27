@@ -17,14 +17,20 @@ await withCompetitionService(async (baseURL, db) => {
   try {
     const initial = await launch();
     try {
-      const signup = await initial.request.post("/api/auth/signup", {
-        headers: { origin: baseURL },
-        data: { email: "restart@example.com", password: "session-test", diet: "veg", city: "Pune", address: "Test street" },
-      });
-      assert.equal(signup.status(), 201);
-      assert.deepEqual(await signup.json(), { ok: true });
       const page = await initial.newPage();
       await page.goto("/");
+      await page.getByRole("button", { name: "Create account", exact: true }).click();
+      await page.locator("input[type=email]").fill("restart@example.com");
+      await page.locator("input[type=password]").fill("session-test");
+      await page.getByLabel("Diet").selectOption("veg");
+      await page.getByLabel("City").selectOption("Pune");
+      await page.getByLabel("Delivery address").fill("Test street");
+      const submitted = page.waitForResponse(r => r.url().endsWith("/api/auth/signup"));
+      await page.getByRole("button", { name: "Create my account" }).click();
+      const signup = await submitted;
+      assert.equal(signup.status(), 201);
+      assert.deepEqual(await signup.json(), { ok: true });
+      await page.getByRole("button", { name: /Open profile for/ }).waitFor();
       await page.evaluate(() => localStorage.setItem("twiggy-token", "obsolete"));
     } finally {
       await initial.close();
@@ -69,7 +75,16 @@ await withCompetitionService(async (baseURL, db) => {
     assert.equal((await signingOutBrowser.request.patch("/api/profile", {
       headers: { origin: "https://other.example", "sec-fetch-site": "cross-site" }, data: { budget: 12345 },
     })).status(), 401);
-    const { user } = await (await signingOutBrowser.request.get("/api/profile")).json();
+    const profileResponse = await signingOutBrowser.request.get("/api/profile");
+    const { user } = await profileResponse.json();
+    const sessionId = profileResponse.headers()["x-twiggy-session"];
+    assert.ok(sessionId && sessionId !== web.value);
+    const mixed = await signingOutBrowser.request.post("/api/auth/logout", {
+      headers: { ...headers, authorization: "Bearer invalid", "X-Twiggy-Session": sessionId },
+    });
+    assert.equal(mixed.status(), 401);
+    assert.equal(mixed.headers()["set-cookie"], undefined);
+    assert.equal((await signingOutBrowser.request.get("/api/profile")).status(), 200);
     assert.notEqual(user.budget, 12345);
     const owner = user.id;
     const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -101,6 +116,7 @@ await withCompetitionService(async (baseURL, db) => {
       assert.ok(typeof token === "string" && token);
       const headers = { authorization: "Bearer " + token };
       const profile = await fetch(baseURL + "/api/profile", { headers });
+      assert.equal(profile.headers.has("x-twiggy-session"), false);
       assert.equal((await profile.json()).user.id, owner);
       const { sessions } = await (await fetch(baseURL + "/api/auth/sessions", { headers })).json();
       const current = sessions.find((s: { current: boolean }) => s.current);
@@ -195,6 +211,11 @@ await withCompetitionService(async (baseURL, db) => {
     const target = sessions.find(s => s.type === "WEB" && !s.current);
     assert.ok(target);
     const webId = target.id;
+    const wrongSession = await survivingBrowser.request.post("/api/auth/logout", {
+      headers: { ...headers, "X-Twiggy-Session": webId },
+    });
+    assert.equal(wrongSession.status(), 409);
+    assert.equal(wrongSession.headers()["set-cookie"], undefined);
     assert.equal((await revoke(webId, other)).status(), 404);
     assert.equal((await signingOutBrowser.request.get("/api/profile")).status(), 200);
     assert.equal((await revoke(webId)).status(), 204);
@@ -237,7 +258,10 @@ await withCompetitionService(async (baseURL, db) => {
     console.log("Passed closed storefront, server refusal and automatic opening");
     assert.equal((await addRice()).status(), 200);
     await db.query("UPDATE restaurants SET is_open = false WHERE id = 'test'");
-    assert.equal((await survivingBrowser.request.patch("/api/cart/rice", { headers, data: { quantity: 2 } })).status(), 409);
+    // Preserve the original contract. Editing a saved cart doesn't authorize checkout.
+    const edited = await survivingBrowser.request.patch("/api/cart/rice", { headers, data: { quantity: 2 } });
+    assert.equal(edited.status(), 200);
+    assert.equal((await edited.json()).cart.items[0].quantity, 2);
     assert.equal((await survivingBrowser.request.post("/api/orders/preview", { headers, data: {} })).status(), 409);
     assert.equal((await survivingBrowser.request.delete("/api/cart/rice", { headers })).status(), 200);
     await db.query("UPDATE restaurants SET is_open = true WHERE id = 'test'");
@@ -316,11 +340,24 @@ await withCompetitionService(async (baseURL, db) => {
     assert.equal(await page.evaluate(() => localStorage.getItem("twiggy-session")), null);
     // Another tab changes the cookie while the second diner's page is still open.
     await page.getByRole("button", { name: "Close conversation history" }).click();
+    const stale = await signingOutBrowser.newPage();
+    await stale.goto("/");
+    await stale.getByRole("button", { name: /Open profile for/ }).click();
+    await stale.route("**/api/auth/logout", route => route.fulfill({ status: 503 }), { times: 1 });
+    await stale.getByRole("button", { name: "Sign out" }).click();
+    await stale.getByRole("button", { name: "Retry sign out" }).waitFor();
     assert.equal((await signingOutBrowser.request.post("/api/auth/login", { headers, data: credentials })).status(), 200);
+    const replacement = await signingOutBrowser.request.get("/api/profile");
+    assert.equal((await replacement.json()).user.id, owner);
+    await stale.getByRole("button", { name: "Retry sign out" }).click();
+    await stale.getByText(/browser session changed/).waitFor();
     await history.click();
     await page.getByRole("heading", { name: "Log in to Twiggy" }).waitFor();
     await assertPreviousDinerHidden();
-    console.log("Passed expiry and different-diner isolation");
+    const afterLogout = await signingOutBrowser.request.get("/api/profile");
+    assert.equal(afterLogout.status(), 200);
+    assert.equal(afterLogout.headers()["x-twiggy-session"], replacement.headers()["x-twiggy-session"]);
+    console.log("Passed expiry, different-diner isolation and stale logout");
 
     // Complete the recovered Shopping Cycle with the surviving WEB session.
     const preview = async () => {

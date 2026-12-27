@@ -1,3 +1,4 @@
+import { applyShoppingConstraints, readShoppingConstraints } from "./shopping-constraints";
 import { restaurantHours } from "./restaurant-hours";
 import { catalogCuisineTypes, searchContextSchema, type DishDiscoveryInput } from "./dish-search";
 import { createHash, randomUUID } from "node:crypto";
@@ -71,32 +72,6 @@ type OrderRow = {
   updated_at: Date;
   cancelled_at: Date | null;
 };
-
-type ShoppingConstraints = {
-  budgetLimit?: number;
-  allergens: string[];
-  diet?: AuthenticatedUser["diet"];
-  maxEtaMinutes?: number;
-  spicy?: boolean;
-};
-
-function readShoppingConstraints(value: unknown): ShoppingConstraints {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return { allergens: [] };
-  const state = value as Partial<ShoppingConstraints>;
-  return {
-    allergens: Array.isArray(state.allergens) ? state.allergens.filter((item): item is string => typeof item === "string") : [],
-    ...(typeof state.budgetLimit === "number" ? { budgetLimit: state.budgetLimit } : {}),
-    ...(state.diet === "veg" || state.diet === "jain" || state.diet === "eggetarian" || state.diet === "nonveg" ? { diet: state.diet } : {}),
-    ...(typeof state.maxEtaMinutes === "number" ? { maxEtaMinutes: state.maxEtaMinutes } : {}),
-    ...(typeof state.spicy === "boolean" ? { spicy: state.spicy } : {}),
-  };
-}
-
-function applyShoppingConstraints(user: AuthenticatedUser, state: ShoppingConstraints): AuthenticatedUser {
-  const rank = { nonveg: 0, eggetarian: 1, veg: 2, jain: 3 } as const;
-  const diet = state.diet && rank[state.diet] > rank[user.diet] ? state.diet : user.diet;
-  return { ...user, diet, allergens: [...new Set([...user.allergens, ...state.allergens])] };
-}
 
 function stricterBudget(requestedBudget: number | undefined, cycleBudget: number | undefined): number | undefined {
   if (requestedBudget === undefined) return cycleBudget;
@@ -669,17 +644,6 @@ export async function updateCartItemQuantity(
       [cart.id, dishId],
     );
     if (!itemResult.rows[0]) throw new HttpError(404, "That dish is not in the active cart.");
-
-    if (quantity > itemResult.rows[0].quantity) {
-      const restaurant = await client.query<Pick<RestaurantRow, "is_open" | "open_hours">>(
-        "SELECT r.is_open, r.open_hours FROM restaurants r JOIN carts c ON c.restaurant_id = r.id WHERE c.id = $1",
-        [cart.id],
-      );
-      const row = restaurant.rows[0];
-      if (!row || !restaurantIsOpen({ isOpen: row.is_open, openHours: row.open_hours })) {
-        throw new HttpError(409, "This restaurant is closed and cannot take orders.");
-      }
-    }
 
     if (quantity === 0) {
       await client.query("DELETE FROM cart_items WHERE cart_id = $1 AND dish_id = $2", [cart.id, dishId]);

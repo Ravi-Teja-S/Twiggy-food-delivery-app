@@ -341,14 +341,19 @@ function browserStorage() {
 
 export default function GenieApp() {
   const [loginRequired, setLoginRequired] = useState(false);
-  const [logout, setLogout] = useState<"idle" | "pending" | "failed">("idle");
+  const [logout, setLogout] = useState<"idle" | "pending" | "failed" | "changed">("idle");
+  const logoutSession = useRef("");
 
-  async function signOut() {
+  async function signOut(session: string) {
+    logoutSession.current = session;
     setLogout("pending");
     browserStorage()?.removeItem("twiggy-session");
     try {
-      const response = await fetch("/api/auth/logout", { method: "POST", keepalive: true });
-      setLogout(response.ok ? "idle" : "failed");
+      const response = await fetch("/api/auth/logout", {
+        method: "POST", keepalive: true, headers: { "X-Twiggy-Session": session },
+      });
+      if (response.ok) setLoginRequired(true);
+      setLogout(response.ok ? "idle" : response.status === 409 ? "changed" : "failed");
     } catch {
       setLogout("failed");
     }
@@ -361,10 +366,15 @@ export default function GenieApp() {
   }
   return (
     <main className="auth-page">
-      {logout === "pending" ? <p role="status">Signing out…</p> : (
+      {logout === "pending" ? <p role="status">Signing out…</p> : logout === "changed" ? (
+        <div role="alert">
+          <p>The browser session changed. Your previous login may still be active.</p>
+          <button onClick={() => { setLoginRequired(true); setLogout("idle"); }}>Back to sign in</button>
+        </div>
+      ) : (
         <div role="alert">
           <p>We couldn’t confirm sign-out. Your session may still be active.</p>
-          <button onClick={signOut}>Retry sign out</button>
+          <button onClick={() => signOut(logoutSession.current)}>Retry sign out</button>
         </div>
       )}
     </main>
@@ -372,7 +382,7 @@ export default function GenieApp() {
 }
 
 function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
-  onSignOut: () => void;
+  onSignOut: (session: string) => void;
   loginRequired: boolean;
   setLoginRequired: (required: boolean) => void;
 }) {
@@ -550,6 +560,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
   }, [mobileMenuOpen]);
 
   const expectedDiner = useRef<string | null>(null);
+  const webSession = useRef("");
   const protectedFetch = useCallback(async (url: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
     if (expectedDiner.current) headers.set("X-Twiggy-Diner", expectedDiner.current);
@@ -677,8 +688,11 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     let active = true;
     void (async () => {
       try {
-        const { user } = await api<{ user: UserProfile }>("/api/profile");
+        const response = await protectedFetch("/api/profile");
+        const { user } = await responseJson<{ user: UserProfile }>(response);
         if (!active) return;
+        webSession.current = response.headers.get("X-Twiggy-Session") ?? "";
+        if (!webSession.current) throw new Error("Missing browser session ID.");
         expectedDiner.current = user.id;
         const [history] = await Promise.all([restoreConversation(), refreshCart(), refreshOrders()]);
         if (!active) return;
@@ -692,7 +706,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
       }
     })();
     return () => { active = false; };
-  }, [api, startup, loginRequired, restoreConversation, loadDiscovery, refreshCart, refreshOrders]);
+  }, [protectedFetch, startup, loginRequired, restoreConversation, loadDiscovery, refreshCart, refreshOrders]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -812,7 +826,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
 
   function signOut() {
     requests.abort();
-    onSignOut();
+    onSignOut(webSession.current);
   }
   const conversationRequest = useRef(0);
   async function openConversation(id: string) {

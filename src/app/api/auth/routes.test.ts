@@ -10,12 +10,10 @@ const { queryMock, hashMock, compareMock, createSessionMock, revokeSessionMock }
 
 vi.mock("bcryptjs", () => ({ default: { hash: hashMock, compare: compareMock } }));
 vi.mock("@/lib/db", () => ({ query: queryMock }));
-vi.mock("@/lib/auth", () => ({
+vi.mock("@/lib/auth", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/auth")>(),
   createWebSession: createSessionMock,
   revokeWebSession: revokeSessionMock,
-  isSameOriginMutation: (request: Request) => request.headers.get("origin") === new URL(request.url).origin,
-  webCookieHeader: (credential: string) => `twiggy-web=${credential}; Path=/; Max-Age=2592000; HttpOnly; SameSite=Lax`,
-  expiredWebCookieHeader: () => "twiggy-web=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
 }));
 
 import { POST as signup } from "@/app/api/auth/signup/route";
@@ -30,7 +28,7 @@ describe("browser authentication routes", () => {
     hashMock.mockResolvedValue("password-hash");
     compareMock.mockResolvedValue(true);
     createSessionMock.mockResolvedValue("opaque-browser-session");
-    revokeSessionMock.mockResolvedValue(undefined);
+    revokeSessionMock.mockReset().mockResolvedValue(true);
   });
 
   it("signs up with a persistent HttpOnly cookie and no credential in JSON", async () => {
@@ -62,12 +60,30 @@ describe("browser authentication routes", () => {
 
   it("expires and revokes the browser session on sign-out", async () => {
     const response = await logout(new Request("https://twiggy.test/api/auth/logout", {
-      method: "POST", headers: { ...sameOrigin, cookie: "twiggy-web=opaque-browser-session" },
+      method: "POST", headers: { ...sameOrigin, cookie: "twiggy-web=opaque-browser-session", "X-Twiggy-Session": "current" },
     }));
 
     expect(response.status).toBe(200);
     expect(response.headers.get("set-cookie")).toContain("Max-Age=0");
     expect(revokeSessionMock).toHaveBeenCalledOnce();
+  });
+
+  it.each(["Bearer invalid", "Basic bad", ""])("rejects explicit authorization %s before logout", async authorization => {
+    const response = await logout(new Request("https://twiggy.test/api/auth/logout", {
+      method: "POST", headers: { ...sameOrigin, cookie: "twiggy-web=valid", authorization, "X-Twiggy-Session": "current" },
+    }));
+    expect(response.status).toBe(401);
+    expect(response.headers.has("set-cookie")).toBe(false);
+    expect(revokeSessionMock).not.toHaveBeenCalled();
+  });
+
+  it("does not clear the replacement cookie when the page is stale", async () => {
+    revokeSessionMock.mockResolvedValue(false);
+    const response = await logout(new Request("https://twiggy.test/api/auth/logout", {
+      method: "POST", headers: { ...sameOrigin, cookie: "twiggy-web=new", "X-Twiggy-Session": "previous" },
+    }));
+    expect(response.status).toBe(409);
+    expect(response.headers.has("set-cookie")).toBe(false);
   });
 
   it("blocks a cross-site login request", async () => {

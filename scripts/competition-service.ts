@@ -1,4 +1,4 @@
-import { cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
@@ -14,9 +14,12 @@ export async function withCompetitionService(run: (baseUrl: string, db: Client) 
   const dir = mkdtempSync(".next/competition-");
   let container: string | undefined;
   try {
-    for (const path of ["src", "images", "dishes.json", "package.json", "tsconfig.json", "next.config.ts"]) {
+    for (const path of ["src", "images", "dishes.json", "package.json", "tsconfig.json"]) {
       cpSync(path, `${dir}/${path}`, { recursive: true });
     }
+    // The dev compiler reads its own config. Never persist a cache in the disposable app.
+    const conf = { serverExternalPackages: ["pg"], experimental: { turbopackFileSystemCacheForDev: false } };
+    writeFileSync(`${dir}/next.config.mjs`, "export default " + JSON.stringify(conf));
     container = docker("run", "--rm", "-d", "-p", "127.0.0.1::5432",
       "-e", `POSTGRES_PASSWORD=${password}`, "postgres:17-alpine");
     const address = docker("port", container, "5432/tcp");
@@ -35,16 +38,17 @@ export async function withCompetitionService(run: (baseUrl: string, db: Client) 
     execFileSync(process.execPath, ["--import", "tsx", "scripts/migrate.ts"], { stdio: "inherit" });
     const db = new Client({ connectionString: process.env.DATABASE_URL });
     await db.connect();
-    // Next needs the actual port to construct the origin for cookie mutations.
+    // Exercise a public hostname distinct from the app's internal request URL.
     const server = createServer();
     let app: ReturnType<typeof next> | undefined;
     try {
       await new Promise<void>(resolve => server.listen(0, "localhost", resolve));
       const endpoint = server.address();
       if (!endpoint || typeof endpoint === "string") throw new Error("Missing server port.");
+      process.env.TWIGGY_PUBLIC_ORIGIN = `http://localhost:${endpoint.port}`;
       app = next({
-        dir, dev: true, hostname: "localhost", port: endpoint.port,
-        conf: { serverExternalPackages: ["pg"], experimental: { turbopackFileSystemCacheForDev: false } },
+        dir, dev: true, hostname: "127.0.0.1", port: endpoint.port,
+        conf,
       });
       server.on("request", app.getRequestHandler());
       await app.prepare();

@@ -1,5 +1,24 @@
 # Session cutover verification
 
+## Approved cutover policy
+
+The project owner confirmed the following settings during the branch review for #7, after implementation and before rollout. WEB sessions last 30 days and MCP sessions last 12 hours. Neither renews automatically. JWTs are rejected immediately at cutover with no grace period. Browser users sign in again, registered assistants obtain replacement credentials with the password endpoint, and evaluation clients request fresh diners. See the [replacement procedure](../README.md#browser-and-assistant-sessions).
+
+## Branch verification after review
+
+All 127 Vitest tests, TypeScript, ESLint, Chrome session checks and real MCP/REST competition checks passed. The browser suite exercised signup through the form, restart, differing internal and public hostnames, rejection of a mixed bearer and cookie, and a stale sign-out retry after switching diners. The local test used HTTP with a configured public origin. Production proxy and TLS verification remain rollout checks.
+
+The [two live evaluation commands](competition.md#comparing-live-evaluation-runs) each ran 40 intents against a separate seeded database with `sarvam-105b`. Both recorded zero orders and zero reported constraint violations.
+
+| Runner | Passed intents | Remaining checks |
+| --- | --- | --- |
+| Original at `2099cf1` | 38/40 | Confirmation failed on 15 and 29. The default runner deferred the high-value check on 5. |
+| Current | 38/40 | 295 checks passed, none failed. Confirmation was untested on 15 and 29. |
+
+Genie found no eligible chicken biryani for 15 and 29, so neither had an Order Preview. The original scorer requires a suggestion or preview, while the current scorer reports these checks as untested. Both final runs returned chicken biryani for intent 8 after the alias correction. The original runner now sees the actual cuisine filters sent to search. Its scoring and inputs remain frozen.
+
+## Original migration checks
+
 Checked locally against [#1](https://github.com/Ravi-Teja-S/Twiggy-food-delivery-app/issues/1) for [#7](https://github.com/Ravi-Teja-S/Twiggy-food-delivery-app/issues/7). The prerequisite issues were open on GitHub. Verification used their implementations on the current branch.
 
 | Prerequisite | Evidence before JWT removal |
@@ -20,7 +39,7 @@ Before removal, two assistants also obtained independent credentials through the
 
 Both integration suites use temporary apps and disposable PostgreSQL containers. The tests simulate expiry by aging fixtures. Deployment, production data and real client reconnection were outside this check.
 
-## Live evaluation
+## Historical live evaluation before review
 
 Ran the unchanged `scripts/eval.ts` against a temporary app seeded with the full catalog and the configured Sarvam model (`sarvam-105b`). All 40 intents completed. **17/40 passed**, with zero reported constraint violations and no authentication failures. Estimated model cost was ₹5.67.
 
