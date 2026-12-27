@@ -72,6 +72,8 @@ type RestaurantResult = {
   cuisine: string;
   rating: number;
   isOpen: boolean;
+  closedLabel: string | null;
+  nextChangeAt: number | null;
   priceBand: number;
   fastestPrepMinutes: number;
   travelMinutes: number;
@@ -79,7 +81,7 @@ type RestaurantResult = {
   etaSource: "google_routes" | "haversine";
 };
 
-type RestaurantDetails = Pick<RestaurantResult, "id" | "name" | "city" | "cuisine" | "rating" | "isOpen"> & {
+type RestaurantDetails = Pick<RestaurantResult, "id" | "name" | "city" | "cuisine" | "rating" | "isOpen" | "closedLabel" | "nextChangeAt"> & {
   description: string;
   openHours: string;
 };
@@ -110,7 +112,7 @@ type MenuResponse = {
   dishes: MenuDish[];
 };
 
-type FeedDish = MenuDish & {
+type FeedDish = MenuDish & Pick<RestaurantResult, "isOpen" | "closedLabel"> & {
   restaurantName: string;
   cuisine: string;
   etaMinutes: number;
@@ -258,7 +260,7 @@ function DishTile({
 }) {
   const image = getDishImage(dish.name);
   const [imageFailed, setImageFailed] = useState(false);
-  const addBlockReason = dishAddBlockReason(dish, budget);
+  const addBlockReason = dishAddBlockReason(dish, budget, dish.isOpen);
   return (
     <article className="food-tile">
       {image && !imageFailed && (
@@ -280,7 +282,7 @@ function DishTile({
         <p className="food-cuisine">{dish.cuisine}</p>
         <h3>{dish.name}</h3>
         <p className="food-restaurant">{dish.restaurantName}</p>
-        <div className="food-meta"><span>★ {dish.rating.toFixed(1)}</span><span>~{dish.etaMinutes} min</span></div>
+        <div className="food-meta"><span>★ {dish.rating.toFixed(1)}</span><span className={dish.isOpen ? undefined : "opening-label"}>{dish.closedLabel ?? `~${dish.etaMinutes} min`}</span></div>
         <div className="food-tile-bottom">
           <strong>₹{dish.price}</strong>
           {dish.price > budget && <span className="budget-hint">Above your budget</span>}
@@ -314,7 +316,7 @@ function RestaurantTile({
       <span className="restaurant-tile-copy">
         <span className="restaurant-cuisine">{restaurant.cuisine}</span>
         <strong>{restaurant.name}</strong>
-        <span className="restaurant-meta">★ {restaurant.rating.toFixed(1)} <i /> ~{restaurant.etaMinutes} min</span>
+        <span className="restaurant-meta">★ {restaurant.rating.toFixed(1)} <i /> {restaurant.isOpen ? `~${restaurant.etaMinutes} min` : <span className="opening-label">{restaurant.closedLabel}</span>}</span>
       </span>
       <span className="restaurant-arrow" aria-hidden="true">→</span>
     </button>
@@ -421,6 +423,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [toastNotification, setToastNotification] = useState<AppNotification | null>(null);
   const [suggestionQuantities, setSuggestionQuantities] = useState<Record<string, number>>({});
+  const [cityRestaurants, setCityRestaurants] = useState<RestaurantResult[]>([]);
   const [restaurants, setRestaurants] = useState<RestaurantResult[]>([]);
   const [feedDishes, setFeedDishes] = useState<FeedDish[]>([]);
   const [discoveryBusy, setDiscoveryBusy] = useState(false);
@@ -590,7 +593,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
       setDiscoveryBusy(true);
       setDiscoveryError("");
       try {
-        const searchParams = new URLSearchParams({ maxPrice: "100000", includeMenus: "featured" });
+        const searchParams = new URLSearchParams({ maxPrice: "100000", includeMenus: "featured", includeClosed: "true" });
         if (queryText.trim()) {
           searchParams.set("q", queryText.trim());
         }
@@ -599,9 +602,10 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
         );
         if (requestId !== discoveryRequestRef.current) return;
         const rankedRestaurants = [...result.restaurants].sort(
-          (left, right) => right.rating - left.rating || left.etaMinutes - right.etaMinutes,
+          (left, right) => Number(right.isOpen) - Number(left.isOpen) || right.rating - left.rating || left.etaMinutes - right.etaMinutes,
         );
         setRestaurants(rankedRestaurants);
+        if (!queryText.trim()) setCityRestaurants(rankedRestaurants);
 
         const restaurantById = new Map(rankedRestaurants.map((restaurant) => [restaurant.id, restaurant]));
         const dishes = result.menus.flatMap((menu) => {
@@ -614,9 +618,11 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
             restaurantName: menu.restaurant.name,
             cuisine: menu.restaurant.cuisine,
             etaMinutes: restaurant.etaMinutes,
+            isOpen: restaurant.isOpen,
+            closedLabel: restaurant.closedLabel,
           }));
         });
-        setFeedDishes(rankDishRecommendations(dishes, activeProfile.budget));
+        setFeedDishes(rankDishRecommendations(dishes, activeProfile.budget).sort((a, b) => Number(b.isOpen) - Number(a.isOpen)));
         setActiveSearch(queryText.trim());
       } catch (error) {
         if (requestId === discoveryRequestRef.current) {
@@ -630,6 +636,24 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     },
     [api],
   );
+
+  useEffect(() => {
+    if (!profile || discoveryBusy) return;
+    const next = Math.min(...cityRestaurants.map(r => r.nextChangeAt ?? Infinity));
+    if (!Number.isFinite(next)) return;
+    const timer = window.setTimeout(async () => {
+      if (activeSearch) {
+        try {
+          const result = await api<{ restaurants: RestaurantResult[] }>("/api/restaurants?includeClosed=true");
+          setCityRestaurants(result.restaurants);
+        } catch {
+          // Discovery below handles authentication and retry feedback.
+        }
+      }
+      void loadDiscovery(profile, activeSearch);
+    }, Math.max(1000, next - Date.now() + 250, discoveryError ? 30000 : 0));
+    return () => window.clearTimeout(timer);
+  }, [activeSearch, api, cityRestaurants, discoveryBusy, discoveryError, loadDiscovery, profile]);
 
   const restoreConversation = useCallback(async () => {
     const saved = browserStorage()?.getItem("twiggy-session");
@@ -1508,6 +1532,10 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     );
   }
 
+  const availability = new Map([...cityRestaurants, ...restaurants].map(r => [r.id, r]));
+  const closedFor = (id?: string | null) => id ? availability.get(id)?.closedLabel : undefined;
+  const cartClosure = closedFor(cart?.restaurantId);
+  const menuStatus = restaurantDetails && (availability.get(restaurantDetails.id) ?? restaurantDetails);
   const recommendedRestaurants = showAllRestaurants ? restaurants : restaurants.slice(0, 8);
   const recommendedDishes = feedDishes.slice(0, 8);
   const cityPack = getCityPack(profile.city);
@@ -1806,7 +1834,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                 <section className="feed-section">
                   <div className="section-heading">
                     <div><p className="eyebrow">HANDPICKED FOR YOU</p><h2>Recommended restaurants</h2></div>
-                    <span>{discoveryBusy ? "Loading restaurants…" : `${showAllRestaurants ? restaurants.length : Math.min(8, restaurants.length)} of ${restaurants.length} open restaurants · top rated first`}</span>
+                    <span>{discoveryBusy ? "Loading restaurants…" : `${showAllRestaurants ? restaurants.length : Math.min(8, restaurants.length)} of ${restaurants.length} restaurants · open first`}</span>
                   </div>
                   {!discoveryBusy && restaurants.length > 0 && <TwiggyMap api={api} restaurants={restaurants} />}
                   {discoveryBusy ? <p className="feed-message">Finding great spots around you…</p> : (
@@ -1818,7 +1846,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                         <CityEmptyState
                           pack={cityPack}
                           title="No restaurants found"
-                          description={`No open restaurants with dishes matching your profile were found in ${profile.city}.`}
+                          description={`No restaurants with dishes matching your profile were found in ${profile.city}.`}
                         />
                       )}
                     </div>
@@ -1922,7 +1950,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                     <div>
                       <p>{restaurantDetails.cuisine} · {restaurantDetails.city}</p>
                       <h1>{restaurantDetails.name}</h1>
-                      <span className="restaurant-detail-rating">★ {restaurantDetails.rating.toFixed(1)} <i /> {restaurantDetails.isOpen ? "Open now" : "Closed now"}</span>
+                      <span className="restaurant-detail-rating">★ {restaurantDetails.rating.toFixed(1)} <i /> {menuStatus?.closedLabel ?? "Open now"}</span>
                     </div>
                   </div>
                 </section>
@@ -1951,9 +1979,9 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                           </div>
                           <div className="restaurant-menu-action">
                             <strong>₹{dish.price}</strong>
-                            <span className="add-button-tooltip" aria-label={dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen) ? `Cannot add ${dish.name}: ${dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen)}` : undefined} tabIndex={dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen) ? 0 : undefined}>
-                              <button className="add-dish-button" disabled={shoppingBusy === dish.id || Boolean(dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen))} onClick={() => void addDishToCart(dish.id, dish.name)}>{shoppingBusy === dish.id ? "Adding…" : "Add to cart"}</button>
-                              {dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen) && <span className="add-button-hint" role="tooltip">{dishAddBlockReason(dish, profile.budget, restaurantDetails.isOpen)}</span>}
+                            <span className="add-button-tooltip" aria-label={dishAddBlockReason(dish, profile.budget, menuStatus?.isOpen) ? `Cannot add ${dish.name}: ${dishAddBlockReason(dish, profile.budget, menuStatus?.isOpen)}` : undefined} tabIndex={dishAddBlockReason(dish, profile.budget, menuStatus?.isOpen) ? 0 : undefined}>
+                              <button className="add-dish-button" disabled={shoppingBusy === dish.id || Boolean(dishAddBlockReason(dish, profile.budget, menuStatus?.isOpen))} onClick={() => void addDishToCart(dish.id, dish.name)}>{shoppingBusy === dish.id ? "Adding…" : "Add to cart"}</button>
+                              {dishAddBlockReason(dish, profile.budget, menuStatus?.isOpen) && <span className="add-button-hint" role="tooltip">{dishAddBlockReason(dish, profile.budget, menuStatus?.isOpen)}</span>}
                             </span>
                           </div>
                         </li>
@@ -2086,10 +2114,10 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                   </label>
                 )}
                 {paymentError && <p className="page-error" role="alert">{paymentError}</p>}
-                <button className="primary-button full-width" disabled={checkoutBusy || !preview.deliveryLocation.hasPin || confirmedLocation !== preview.confirmationId || (preview.requiresAdditionalConfirmation && !highValueConfirmed)} onClick={continueToPayment}>Confirm order & continue to payment</button>
+                <button className="primary-button full-width" disabled={Boolean(cartClosure) || checkoutBusy || !preview.deliveryLocation.hasPin || confirmedLocation !== preview.confirmationId || (preview.requiresAdditionalConfirmation && !highValueConfirmed)} onClick={continueToPayment}>Confirm order & continue to payment</button>
               </div>
             ) : (
-              <div className="checkout-card">{paymentError && <p role="alert">{paymentError}</p>}<p>Your preview is no longer available. Review your active cart again.</p><button className="primary-button" onClick={() => void openOrderReview()}>Refresh order review</button></div>
+              <div className="checkout-card">{paymentError && <p role="alert">{paymentError}</p>}<p>Your preview is no longer available. Review your active cart again.</p><button className="primary-button" disabled={Boolean(cartClosure)} onClick={() => void openOrderReview()}>Refresh order review</button></div>
             )}
           </section>
         )}
@@ -2112,7 +2140,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                   <span>No card number, UPI ID, or banking details will be requested.</span>
                 </CityNotice>
                 {paymentError && <p className="page-error" role="alert">{paymentError}</p>}
-                <button className="primary-button full-width" disabled={checkoutBusy} onClick={() => void completeDemoPayment()}>
+                <button className="primary-button full-width" disabled={Boolean(cartClosure) || checkoutBusy} onClick={() => void completeDemoPayment()}>
                   {checkoutBusy ? "Finishing checkout…" : paymentMethod === "cod" ? "Place order with Cash on Delivery" : "Complete demo payment"}
                 </button>
               </div>
@@ -2144,7 +2172,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                           <button
                             type="button"
                             aria-label={`Increase ${item.name} quantity`}
-                            disabled={cartItemBusy === item.id || item.quantity >= 50}
+                            disabled={Boolean(cartClosure) || cartItemBusy === item.id || item.quantity >= 50}
                             onClick={() => void setCartItemQuantity(item, item.quantity + 1)}
                           >+</button>
                         </div>
@@ -2165,7 +2193,8 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                 <div className="cart-total"><span>Subtotal</span><strong className={cart.totalAmount > profile.budget ? "cart-over-budget" : undefined}>₹{cart.totalAmount}</strong></div>
                 {cart.totalAmount > profile.budget && <p className="budget-hint cart-budget-warning">Above your default budget of ₹{profile.budget}</p>}
                 {shoppingError && <p className="page-error" role="alert">{shoppingError}</p>}
-                <button className="primary-button full-width drawer-checkout-button" disabled={checkoutBusy} onClick={() => void openOrderReview()}>{checkoutBusy ? "Preparing review…" : "Review order"}</button>
+                {cartClosure && <p className="opening-label">{cart.restaurantName} · {cartClosure}</p>}
+                <button className="primary-button full-width drawer-checkout-button" disabled={Boolean(cartClosure) || checkoutBusy} onClick={() => void openOrderReview()}>{checkoutBusy ? "Preparing review…" : "Review order"}</button>
               </>
             ) : (
               <div className="empty-cart">
@@ -2241,8 +2270,8 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                     {message.suggestions && message.suggestions.length > 0 && (
                       <div className="chat-dish-suggestions">
                         {message.suggestions.map((dish) => (
-                          <button type="button" className="chat-dish-suggestion" key={dish.id} onClick={() => askSuggestionQuantity(dish)}>
-                            <span><strong>{dish.name}</strong><small>{dish.restaurantName} · ₹{dish.price} · ~{dish.etaMinutes} min</small></span>
+                          <button type="button" className="chat-dish-suggestion" disabled={Boolean(closedFor(dish.restaurantId))} key={dish.id} onClick={() => askSuggestionQuantity(dish)}>
+                            <span><strong>{dish.name}</strong><small>{dish.restaurantName} · ₹{dish.price} · {closedFor(dish.restaurantId) ?? `~${dish.etaMinutes} min`}</small></span>
                             <b aria-hidden="true">→</b>
                           </button>
                         ))}
@@ -2255,11 +2284,11 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                         ) : (
                           <>
                             <div className="chat-quantity-counter">
-                              <button type="button" aria-label="Decrease quantity" disabled={shoppingBusy === message.quantityPrompt.id || (suggestionQuantities[message.quantityPrompt.id] ?? 0) === 0} onClick={() => adjustSuggestionQuantity(message.quantityPrompt!.id, -1)}>−</button>
+                              <button type="button" aria-label="Decrease quantity" disabled={Boolean(closedFor(message.quantityPrompt.restaurantId)) || shoppingBusy === message.quantityPrompt.id || (suggestionQuantities[message.quantityPrompt.id] ?? 0) === 0} onClick={() => adjustSuggestionQuantity(message.quantityPrompt!.id, -1)}>−</button>
                               <strong aria-live="polite">{suggestionQuantities[message.quantityPrompt.id] ?? 0}</strong>
-                              <button type="button" aria-label="Increase quantity" disabled={shoppingBusy === message.quantityPrompt.id} onClick={() => adjustSuggestionQuantity(message.quantityPrompt!.id, 1)}>＋</button>
+                              <button type="button" aria-label="Increase quantity" disabled={Boolean(closedFor(message.quantityPrompt.restaurantId)) || shoppingBusy === message.quantityPrompt.id} onClick={() => adjustSuggestionQuantity(message.quantityPrompt!.id, 1)}>＋</button>
                             </div>
-                            <button type="button" className="primary-button" disabled={shoppingBusy === message.quantityPrompt.id || (suggestionQuantities[message.quantityPrompt.id] ?? 0) < 1} onClick={() => void addSuggestedDish(message.quantityPrompt!, suggestionQuantities[message.quantityPrompt!.id] ?? 0)}>
+                            <button type="button" className="primary-button" disabled={Boolean(closedFor(message.quantityPrompt.restaurantId)) || shoppingBusy === message.quantityPrompt.id || (suggestionQuantities[message.quantityPrompt.id] ?? 0) < 1} onClick={() => void addSuggestedDish(message.quantityPrompt!, suggestionQuantities[message.quantityPrompt!.id] ?? 0)}>
                               {shoppingBusy === message.quantityPrompt.id ? "Adding…" : (suggestionQuantities[message.quantityPrompt.id] ?? 0) < 1 ? "Choose a quantity" : `Add ${suggestionQuantities[message.quantityPrompt.id]} to cart`}
                             </button>
                           </>
@@ -2273,7 +2302,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                           <button
                             type="button"
                             className="primary-button"
-                            disabled={shoppingBusy === message.cartSwitchPrompt.dish.id}
+                            disabled={Boolean(closedFor(message.cartSwitchPrompt.dish.restaurantId)) || shoppingBusy === message.cartSwitchPrompt.dish.id}
                             onClick={() => void addSuggestedDish(
                               message.cartSwitchPrompt!.dish,
                               message.cartSwitchPrompt!.quantity,
@@ -2311,7 +2340,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                     </ul>
                     <div className="chat-order-preview-total"><span>Total</span><strong>₹{preview.totalAmount}</strong></div>
                     <div className="chat-order-preview-actions">
-                      <button type="button" className="primary-button" onClick={() => void openOrderReview()}>
+                      <button type="button" className="primary-button" disabled={Boolean(cartClosure)} onClick={() => void openOrderReview()}>
                         Review and confirm
                       </button>
                       <button type="button" className="secondary-button" disabled={checkoutBusy} onClick={() => void cancelOrderPreview()}>

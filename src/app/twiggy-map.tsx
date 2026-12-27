@@ -41,7 +41,7 @@ function loadMaps() {
   return loading;
 }
 
-type Place = Pin & { name: string; rating: number; cuisine: string; etaMinutes: number };
+type Place = Pin & { closedLabel?: string | null; name: string; rating: number; cuisine: string; etaMinutes: number };
 type Track = { approximate: boolean; pickup: Point; destination: Point; path: Point[]; name: string };
 type Props = {
   api: <T>(url: string, init?: RequestInit) => Promise<T>;
@@ -117,7 +117,7 @@ function MapPanel({ api, picker, restaurants, order }: Props) {
         for (const place of initial.restaurants) {
           const p = { lat: place.latitude, lng: place.longitude };
           bounds.extend(p);
-          const summary = [place.name, place.cuisine, place.rating + " ★", "~" + place.etaMinutes + " min"].join(" · ");
+          const summary = [place.name, place.cuisine, place.rating + " ★", place.closedLabel ?? "~" + place.etaMinutes + " min"].join(" · ");
           mark(p, summary, place.rating + " ★").addListener("click", () => setMessage(summary));
         }
         map.fitBounds(bounds, 48);

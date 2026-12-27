@@ -210,6 +210,37 @@ await withCompetitionService(async (baseURL, db) => {
       VALUES ('rice', 'test', 'Rice', 'veg', true, 1, '{}', 100, 10, 4);
     `);
     const addRice = () => survivingBrowser.request.post("/api/cart", { headers, data: { dishId: "rice" } });
+    const browse = await survivingBrowser.newPage();
+    await browse.clock.install();
+    const { rows: [schedule] } = await db.query("SELECT open_hours FROM restaurants WHERE id = 'test'");
+    await db.query(`UPDATE restaurants SET open_hours =
+      to_char((now() AT TIME ZONE 'Asia/Kolkata') + interval '2 hours', 'HH24:MI') || '-' ||
+      to_char((now() AT TIME ZONE 'Asia/Kolkata') + interval '4 hours', 'HH24:MI') WHERE id = 'test'`);
+    assert.equal((await addRice()).status(), 409);
+    const openOnly = await survivingBrowser.request.get("/api/restaurants");
+    assert.deepEqual((await openOnly.json()).restaurants, []);
+    await browse.goto("/", { timeout: 60000 });
+    const kitchen = browse.locator(".restaurant-tile").filter({ hasText: "Kitchen" });
+    await kitchen.getByText(/Opens at/).waitFor();
+    const rice = browse.locator(".food-tile").filter({ hasText: "Rice" }).first();
+    await rice.getByText(/Opens at/).waitFor();
+    assert.ok(await rice.getByRole("button").isDisabled());
+    await kitchen.click();
+    await browse.locator(".restaurant-detail-rating").filter({ hasText: "Opens at" }).waitFor();
+    const addButton = browse.locator(".restaurant-menu-action button").first();
+    assert.ok(await addButton.isDisabled());
+    await db.query("UPDATE restaurants SET open_hours = $1 WHERE id = 'test'", [schedule.open_hours]);
+    await browse.clock.fastForward("02:01:00");
+    await browse.locator(".restaurant-detail-rating").filter({ hasText: "Open now" }).waitFor();
+    assert.ok(await addButton.isEnabled());
+    await browse.close();
+    console.log("Passed closed storefront, server refusal and automatic opening");
+    assert.equal((await addRice()).status(), 200);
+    await db.query("UPDATE restaurants SET is_open = false WHERE id = 'test'");
+    assert.equal((await survivingBrowser.request.patch("/api/cart/rice", { headers, data: { quantity: 2 } })).status(), 409);
+    assert.equal((await survivingBrowser.request.post("/api/orders/preview", { headers, data: {} })).status(), 409);
+    assert.equal((await survivingBrowser.request.delete("/api/cart/rice", { headers })).status(), 200);
+    await db.query("UPDATE restaurants SET is_open = true WHERE id = 'test'");
     assert.equal((await addRice()).status(), 200);
     const signIn = async (email = credentials.email) => {
       await page.locator("input[type=email]").fill(email);

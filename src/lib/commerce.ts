@@ -1,3 +1,4 @@
+import { restaurantHours } from "./restaurant-hours";
 import { catalogCuisineTypes, searchContextSchema, type DishDiscoveryInput } from "./dish-search";
 import { createHash, randomUUID } from "node:crypto";
 import type { PoolClient } from "pg";
@@ -135,40 +136,7 @@ function mapDish(row: DishRow): Dish {
 }
 
 function restaurantIsOpen(restaurant: Pick<Restaurant, "isOpen" | "openHours">): boolean {
-  if (!restaurant.isOpen) {
-    return false;
-  }
-  const [opensAt, closesAt] = restaurant.openHours.split("-");
-  if (!opensAt || !closesAt) {
-    return false;
-  }
-  const time = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Kolkata",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(new Date());
-  const toMinutes = (value: string): number | null => {
-    const match = /^(\d{2}):(\d{2})$/.exec(value);
-    if (!match) {
-      return null;
-    }
-    const hours = Number(match[1]);
-    const minutes = Number(match[2]);
-    if (hours > 23 || minutes > 59) {
-      return null;
-    }
-    return hours * 60 + minutes;
-  };
-  const currentMinutes = toMinutes(time);
-  const openingMinutes = toMinutes(opensAt);
-  const closingMinutes = toMinutes(closesAt);
-  if (currentMinutes === null || openingMinutes === null || closingMinutes === null) {
-    return false;
-  }
-  return openingMinutes <= closingMinutes
-    ? currentMinutes >= openingMinutes && currentMinutes < closingMinutes
-    : currentMinutes >= openingMinutes || currentMinutes < closingMinutes;
+  return restaurantHours(restaurant).isOpen;
 }
 
 async function findRestaurantById(id: string, client?: PoolClient): Promise<Restaurant | null> {
@@ -190,7 +158,7 @@ export async function getRestaurantDetails(restaurantId: string) {
     cuisine: restaurant.cuisine,
     description: restaurant.description,
     rating: restaurant.rating,
-    isOpen: restaurantIsOpen(restaurant),
+    ...restaurantHours(restaurant),
     openHours: restaurant.openHours,
   };
 }
@@ -308,6 +276,7 @@ export async function cancelActiveCartAndPreview(userId: string): Promise<Cart> 
 export async function searchRestaurants(
   profile: AuthenticatedUser,
   input: {
+    includeClosed?: boolean | undefined;
     city?: string | undefined;
     cuisine?: string | undefined;
     query?: string | undefined;
@@ -351,7 +320,7 @@ export async function searchRestaurants(
   );
   const restaurants = restaurantResult.rows
     .map(mapRestaurant)
-    .filter(restaurantIsOpen);
+    .filter(r => input.includeClosed || restaurantIsOpen(r));
   if (restaurants.length === 0) {
     return [];
   }
@@ -408,6 +377,8 @@ export async function searchRestaurants(
     cuisine: string;
     rating: number;
     isOpen: boolean;
+    closedLabel?: string | null;
+    nextChangeAt?: number | null;
     priceBand: number;
     fastestPrepMinutes: number;
     travelMinutes: number;
@@ -428,7 +399,7 @@ export async function searchRestaurants(
       city: restaurant.city,
       cuisine: restaurant.cuisine,
       rating: restaurant.rating,
-      isOpen: restaurant.isOpen,
+      ...(input.includeClosed ? restaurantHours(restaurant) : { isOpen: true }),
       priceBand: restaurant.priceBand,
       fastestPrepMinutes,
       travelMinutes: estimate.minutes,
@@ -437,7 +408,7 @@ export async function searchRestaurants(
     });
   }
 
-  return results.sort((left, right) => left.etaMinutes - right.etaMinutes || right.rating - left.rating);
+  return results.sort((left, right) => Number(right.isOpen) - Number(left.isOpen) || left.etaMinutes - right.etaMinutes || right.rating - left.rating);
 }
 
 export async function getFeaturedMenus(
@@ -445,7 +416,7 @@ export async function getFeaturedMenus(
   profile: AuthenticatedUser,
 ) {
   const featured = [...restaurants]
-    .sort((a, b) => b.rating - a.rating || a.etaMinutes - b.etaMinutes)
+    .sort((a, b) => Number(b.isOpen) - Number(a.isOpen) || b.rating - a.rating || a.etaMinutes - b.etaMinutes)
     .slice(0, 24);
   if (!featured.length) return [];
 
@@ -698,6 +669,17 @@ export async function updateCartItemQuantity(
       [cart.id, dishId],
     );
     if (!itemResult.rows[0]) throw new HttpError(404, "That dish is not in the active cart.");
+
+    if (quantity > itemResult.rows[0].quantity) {
+      const restaurant = await client.query<Pick<RestaurantRow, "is_open" | "open_hours">>(
+        "SELECT r.is_open, r.open_hours FROM restaurants r JOIN carts c ON c.restaurant_id = r.id WHERE c.id = $1",
+        [cart.id],
+      );
+      const row = restaurant.rows[0];
+      if (!row || !restaurantIsOpen({ isOpen: row.is_open, openHours: row.open_hours })) {
+        throw new HttpError(409, "This restaurant is closed and cannot take orders.");
+      }
+    }
 
     if (quantity === 0) {
       await client.query("DELETE FROM cart_items WHERE cart_id = $1 AND dish_id = $2", [cart.id, dishId]);
