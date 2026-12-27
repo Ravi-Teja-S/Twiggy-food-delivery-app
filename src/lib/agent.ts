@@ -1,4 +1,4 @@
-import { searchContextSchema } from "./dish-search";
+import { searchContextSchema, type DishDiscoveryInput } from "./dish-search";
 import seedDishes from "../../dishes.json";
 import { parseFollowUp, refineFilters, restaurantReply } from "./follow-up";
 import { randomUUID } from "node:crypto";
@@ -81,6 +81,7 @@ const dishSearchResultSchema = z.object({
 
 function extractDishQueryFromRequest(text: string): string | undefined {
   const ignoredTerms = new Set([
+    "am", "allergic", "allergy", "free", "from", "breakfast", "that", "please", "suggest", "looking", "find",
     "a", "an", "and", "anything", "around", "arrive", "arrives", "as", "at", "below", "bring", "budget",
     "can", "cheap", "deliver", "delivered", "dessert", "dinner", "dish", "dishes", "fast", "food", "for",
     "get", "give", "good", "i", "in", "is", "it", "light", "lunch", "make", "me", "meal", "mild", "min",
@@ -90,14 +91,14 @@ function extractDishQueryFromRequest(text: string): string | undefined {
     "another", "compare", "between", "difference", "which", "favorite", "best", "least", "most", "without",
     "avoid", "less", "oil", "oily", "onion", "onions", "garlic", "kids", "kid", "people", "person",
     "veg", "vegetarian", "vegan", "jain", "nonveg", "non", "no", "peanut", "peanuts", "dairy", "gluten",
-    "egg", "eggs", "soy", "soya", "shellfish", "tree", "nuts", "nut", "rating", "rated", "stars", "eta",
+    "eggs", "soy", "soya", "shellfish", "tree", "nuts", "nut", "rating", "rated", "stars", "eta",
   ]);
   for (const cuisine of catalogCuisineTypes) {
     if (cuisine !== "Biryani") {
       for (const term of normalizeDishSearch(cuisine).split(/\s+/)) ignoredTerms.add(term);
     }
   }
-  const terms = normalizeDishSearch(text)
+  const terms = normalizeDishSearch(text.replace(/\b(?:no|without|avoid|allergic to)\s+eggs?\b|\begg[- ]free\b/gi, ""))
     .split(/\s+/)
     .filter((term) => term && !/^\d+$/.test(term) && !ignoredTerms.has(term));
   return terms.length > 0 ? terms.join(" ") : undefined;
@@ -112,7 +113,7 @@ function inferCatalogCuisines(text: string): string[] {
   const rules: Array<[string, RegExp]> = [
     ["Biryani", /\b(?:biryani|biriyani|dum rice)\b/i],
     ["Chinese", /\b(?:chinese|noodles?|manchurian|momos?|spring rolls?|chow mein|schezwan|fried rice)\b/i],
-    ["Desserts", /\b(?:dessert|sweet|cake|ice cream|gulab jamun|rasgulla|brownie|pastry)\b/i],
+    ["Desserts", /\b(?:desserts?|sweets?|cake|ice cream|gulab jamun|rasgulla|brownie|pastry)\b/i],
     ["Healthy", /\b(?:healthy|salad|smoothie|light meal|low calorie)\b/i],
     ["North Indian", /\b(?:north indian|roti|chapati|naan|paratha|paneer|chole|chana masala|dal makhani|butter chicken)\b/i],
     ["Seafood", /\b(?:seafood|fish|prawn|shrimp|crab|lobster)\b/i],
@@ -218,15 +219,20 @@ function normalizeDishSearch(value: string): string {
     .toLowerCase()
     .replace(/biriyani/g, "biryani")
     .replace(/biryanis/g, "biryani")
+    .replace(/\bpaneers\b/g, "paneer")
     .replace(/parantha/g, "paratha")
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
 }
 
 function dishMatchesQuery(dishName: string, requestedDish: string): boolean {
-  const normalizedDish = normalizeDishSearch(dishName);
+  const normalizedDish = new Set(normalizeDishSearch(dishName).split(/\s+/));
   const terms = normalizeDishSearch(requestedDish).split(/\s+/).filter(Boolean);
-  return terms.length > 0 && terms.every((term) => normalizedDish.includes(term));
+  return terms.length > 0 && terms.every((term) => normalizedDish.has(term));
+}
+
+function dishFamily(query: string) {
+  return /\b(?:biryani|fried rice|noodles?|dosa|paratha|pizza|burger)\b/.exec(normalizeDishSearch(query))?.[0];
 }
 
 // Vocabulary only. Availability, prices and safety always come from live tool results.
@@ -288,7 +294,8 @@ export function parseCycleConstraints(text: string): Partial<ShoppingCycleState>
       const match = allergenPattern.exec(normalized);
       if (!match || match.index === undefined) return false;
       const beforeAllergen = normalized.slice(Math.max(0, match.index - 45), match.index);
-      return /\b(?:no|without|avoid|allergic to|allergy to|free of|free from)(?:\s+\w+){0,4}\s*$/i.test(beforeAllergen);
+      return /^[-\s]+free\b/.test(normalized.slice(match.index + match[0].length)) ||
+        /\b(?:no|without|avoid|allergic to|allergy to|free of|free from)(?:\s+\w+){0,4}\s*$/i.test(beforeAllergen);
     })
     .map(([allergen]) => allergen);
   if (detectedAllergens.length > 0) constraints.allergens = detectedAllergens;
@@ -866,8 +873,12 @@ async function runGenieTurnUnlocked(
   }>();
   const recommendations = new Map<string, DishRecommendation>();
   const loadedMenus = new Map<string, Record<string, unknown>>();
-  const inferredCuisines: string[] = [];
-  let requestedDishQuery = followUp ? undefined : extractDishQueryFromRequest(input.text);
+  const extracted = followUp ? undefined : extractDishQueryFromRequest(input.text);
+  const requestedCuisines = inferCatalogCuisines(input.text);
+  const broadRequest = !followUp && !extracted && isFoodDiscoveryRequest(input.text);
+  const inferredCuisines: string[] = [...requestedCuisines];
+  let requestedDishQuery = extracted;
+  let originalSearch: DishDiscoveryInput | undefined;
   let restaurantSearchCompleted = false;
   let menuSearchCompleted = false;
   const requestedBudget = shoppingCycle.budgetLimit;
@@ -876,6 +887,15 @@ async function runGenieTurnUnlocked(
     restaurantName: string;
     reasons: string[];
   }>();
+  // A later search for a substitute must never redefine the original dish.
+  const matchesRequest = (name: string) => Boolean(requestedDishQuery &&
+    [requestedDishQuery, ...(originalSearch?.equivalentNames ?? [])].some(q => dishMatchesQuery(name, q)));
+  const relevantAlternative = (dish: DishRecommendation) => {
+    if (!requestedDishQuery || !dish.cuisine || !inferredCuisines.includes(dish.cuisine)) return false;
+    const family = dishFamily(requestedDishQuery);
+    if (family) return dishMatchesQuery(dish.name, family);
+    return originalSearch?.similarDishes?.some(q => dishMatchesQuery(dish.name, q)) ?? false;
+  };
   const recordMenuResult = (rawResult: Record<string, unknown>, restaurantId: string) => {
     const menuResult = menuResultSchema.safeParse(rawResult);
     const restaurant = searchedRestaurants.get(restaurantId);
@@ -888,7 +908,7 @@ async function runGenieTurnUnlocked(
         restaurantName: restaurant.name,
         cuisine: restaurant.cuisine,
         etaMinutes: restaurant.etaMinutes - restaurant.fastestPrepMinutes + dish.prepMinutes,
-        exactMatch: Boolean(requestedDishQuery && dishMatchesQuery(dish.name, requestedDishQuery)),
+        exactMatch: matchesRequest(dish.name),
       });
     }
   };
@@ -899,7 +919,7 @@ async function runGenieTurnUnlocked(
     restaurantSearchCompleted = true;
     for (const dish of result.data.dishes) {
       if (!dish.orderability.allowed) {
-        if (dish.exactMatch) {
+        if (matchesRequest(dish.name)) {
           blockedExactMatches.set(dish.id, {
             name: dish.name,
             restaurantName: dish.restaurantName,
@@ -910,7 +930,7 @@ async function runGenieTurnUnlocked(
       }
       recommendations.set(dish.id, {
         ...dish,
-        exactMatch: dish.exactMatch,
+        exactMatch: matchesRequest(dish.name),
       });
     }
   };
@@ -992,11 +1012,12 @@ async function runGenieTurnUnlocked(
     const safeExactMatches = exactMatches.filter(matchesActiveConstraints);
     const safeAlternatives = [...recommendations.values()].filter((dish) =>
       dish.exactMatch !== true && matchesActiveConstraints(dish) &&
-      inferredCuisines.includes(dish.cuisine ?? ""),
+      relevantAlternative(dish),
     );
     const safeRecommendationPool = hasDishQuery
       ? safeExactMatches.length > 0 ? safeExactMatches : safeAlternatives
-      : [...recommendations.values()].filter(matchesActiveConstraints);
+      : [...recommendations.values()].filter(d => matchesActiveConstraints(d) &&
+        (!requestedCuisines.length || requestedCuisines.includes(d.cuisine ?? "")));
     const rankedSuggestions = getDishRecommendations(safeRecommendationPool, user.budget, recommendationBudget);
     const fallbackText = formatDishRecommendations(safeRecommendationPool, user.budget, recommendationBudget);
     const candidateText = modelContent?.trim();
@@ -1008,7 +1029,7 @@ async function runGenieTurnUnlocked(
     const modelText = truncated || looksIncomplete ? undefined : candidateText;
     const isAlternativePool = hasDishQuery && safeExactMatches.length === 0 && rankedSuggestions.length > 0;
     const noSafeDishResult = hasDishQuery && safeExactMatches.length === 0 && safeRecommendationPool.length === 0;
-    const blockedExactMatch = [...blockedExactMatches.values()][0];
+    const blockedExactMatch = safeExactMatches.length ? undefined : [...blockedExactMatches.values()][0];
     const noSafeBrowseResult = !hasDishQuery && restaurantSearchCompleted &&
       (searchedRestaurants.size === 0 || menuSearchCompleted) && safeRecommendationPool.length === 0;
     const noVerifiedMenuResults = !menuSearchCompleted && (hasDishQuery || isFoodDiscoveryRequest(input.text));
@@ -1061,6 +1082,7 @@ async function runGenieTurnUnlocked(
     }
     const filters = followUp.kind === "more" ? context : refineFilters(context, activeSuggestions, followUp);
     if (!filters) return finishReply("I can't lower that limit any further. Which other preference should I change?");
+    originalSearch = filters;
     requestedDishQuery = filters.query;
     inferredCuisines.push(...filters.cuisines);
     const args = followUp.kind === "more" ? { ...filters, cursor: previous.nextCursor } : filters;
@@ -1083,6 +1105,33 @@ async function runGenieTurnUnlocked(
       followUp.mild && "mild",
     ].filter(Boolean).join(", ") : "";
     return finishReply((limits ? "I searched for options " + limits + ". " : "") + reply.text, toolCallCount, reply.suggestions);
+  }
+
+  // Meals, dietary requirements and cuisine categories are filters, not dish names.
+  // Continue past blocked pages without changing the diner's search.
+  if (broadRequest) {
+    const cuisines = catalogCuisineTypes.filter(c => requestedCuisines.includes(c));
+    let filters: DishDiscoveryInput = {
+      city: searchCity,
+      ...(cuisines.length ? { cuisines } : {}),
+      ...(requestedBudget === undefined ? {} : { maxPrice: requestedBudget }),
+      ...(effectiveUser.diet === "veg" || effectiveUser.diet === "jain" || /\bveg(?:etarian)?\b/i.test(input.text)
+        ? { vegetarian: true } : {}),
+      ...(shoppingCycle.spicy === undefined ? {} : { spicy: shoppingCycle.spicy }),
+      ...(shoppingCycle.maxEtaMinutes === undefined ? {} : { maxEtaMinutes: shoppingCycle.maxEtaMinutes }),
+    };
+    for (let page = 0; page < 6; page++) {
+      toolCallCount++;
+      emit({ type: "tool_start", name: "search_dishes", arguments: filters });
+      const result = await executeAgentTool("search_dishes", filters, effectiveUser, requestedBudget);
+      emit({ type: "tool_result", name: "search_dishes", result, isError: false });
+      await saveMessage(sessionId, { role: "tool", name: "search_dishes", tool_call_id: randomUUID(), content: JSON.stringify(result) });
+      recordDishSearchResult(result);
+      if (recommendations.size || typeof result.nextCursor !== "string") break;
+      filters = { ...filters, cursor: result.nextCursor };
+    }
+    const reply = buildRecommendationReply();
+    return finishReply(reply.text, toolCallCount, reply.suggestions);
   }
 
   for (let turn = 0; turn < 6; turn += 1) {
@@ -1161,13 +1210,15 @@ async function runGenieTurnUnlocked(
           }
           if (toolName === "search_dishes" && typeof parsedArguments === "object" && parsedArguments !== null) {
             const args = toolInputSchemas.search_dishes.parse(parsedArguments);
-            // Sarvam understands the whole utterance. Do not overwrite its dish
-            // name with leftover words from the English fallback parser.
-            requestedDishQuery = args.query;
-            const cuisines = args.cuisines ?? [...catalogCuisineTypes];
-            for (const cuisine of cuisines) {
-              if (!inferredCuisines.includes(cuisine)) inferredCuisines.push(cuisine);
+            if (!originalSearch) {
+              originalSearch = args;
+              // Preserve explicit dish families even when the model broadens its query.
+              const family = extracted && dishFamily(extracted);
+              requestedDishQuery = family ? extracted : args.query ?? extracted;
+              if (family) originalSearch = { ...args, query: extracted, equivalentNames: [] };
+              if (!inferredCuisines.length) inferredCuisines.push(...(args.cuisines ?? []));
             }
+            const cuisines = args.cuisines ?? [...catalogCuisineTypes];
             parsedArguments = {
               ...args,
               cuisines,
@@ -1189,7 +1240,7 @@ async function runGenieTurnUnlocked(
             if (requestedCuisine && !matchedCuisine) {
               throw new HttpError(400, `Choose a Cuisine value from the catalog: ${catalogCuisineTypes.join(", ")}.`);
             }
-            if (matchedCuisine && !inferredCuisines.includes(matchedCuisine)) {
+            if (matchedCuisine && !requestedCuisines.length && !inferredCuisines.includes(matchedCuisine)) {
               inferredCuisines.push(matchedCuisine);
             }
             parsedArguments = {

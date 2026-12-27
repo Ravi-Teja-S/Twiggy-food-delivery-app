@@ -1,5 +1,15 @@
 import { dishSearchSchema } from "../src/lib/dish-search.js";
 
+export function relevantDish(request: string, card: { name: string; exactMatch?: boolean | undefined }) {
+  const name = card.name.toLowerCase().replace(/\s*\([^)]*\)$/, "");
+  const exact = name === request || name.endsWith(" " + request);
+  if (exact) return card.exactMatch === true;
+  if (card.exactMatch !== false) return false;
+  if (request.endsWith("biryani")) return /\bbiryani\b/.test(name);
+  if (request.endsWith("fried rice")) return /\bfried rice\b/.test(name);
+  return false;
+}
+
 export function validCuisineFilter(args: unknown) {
   if (!args || typeof args !== "object" || Array.isArray(args)) return false;
   return !("cuisines" in args) || dishSearchSchema.shape.cuisines.safeParse(args.cuisines).success;

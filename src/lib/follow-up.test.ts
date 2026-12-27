@@ -83,6 +83,53 @@ it("leaves named dishes to normal discovery", () => {
   expect(parseFollowUp("show me cheaper dosa")).toBeUndefined();
 });
 
+it("does not relabel an unrelated later search as an exact dish or an alternative", async () => {
+  history = [];
+  const responses = ["Chicken Biryani", "Chicken", ""];
+  vi.stubEnv("SARVAM_API_KEY", "test-only");
+  vi.stubGlobal("fetch", vi.fn(async () => {
+    const query = responses.shift();
+    const delta = query ? { tool_calls: [{ index: 0, id: query, function: {
+      name: "search_dishes", arguments: JSON.stringify({ query }),
+    } }] } : { content: "Here are chicken dishes." };
+    return new Response("data: " + JSON.stringify({ choices: [{ delta }] }) + "\n\ndata: [DONE]\n\n");
+  }));
+  mocks.search.mockResolvedValueOnce({ ...page, dishes: [] }).mockResolvedValueOnce({
+    ...page, dishes: [{ ...dishes[0], name: "Chicken Kathi Roll", exactMatch: true, cuisine: "Street Food" }],
+  });
+  try {
+    const reply = await turn("chicken biryani for two");
+    expect(reply).toContain("couldn't find");
+    expect(reply).not.toContain("Chicken Kathi Roll");
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+it.each([
+  ["jain food, gluten free", undefined],
+  ["a vegetarian dinner without dairy under 350", undefined],
+  ["Chinese food, I am allergic to soy", "Chinese"],
+  ["a dessert under 150", "Desserts"],
+])("keeps meal and allergy words out of dish names for %s", async (text, cuisine) => {
+  history = [];
+  vi.stubEnv("SARVAM_API_KEY", "test-only");
+  vi.stubGlobal("fetch", vi.fn().mockImplementation(() => new Response(
+    'data: {"choices":[{"delta":{"content":"Please choose."}}]}\n\ndata: [DONE]\n\n',
+  )));
+  try {
+    await turn(text);
+    const filters = mocks.search.mock.calls[0]?.[1];
+    expect(filters).toBeDefined();
+    expect(filters.query).toBeUndefined();
+    if (cuisine) expect(filters.cuisines).toEqual([cuisine]);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
 it.each([
   ["Nanage uppittu beku", "Upma", "Uppittu", "Rava Upma", true],
   ["Uthappam irukka?", "Uttapam", "Uthappam", "Masala Dosa", false],

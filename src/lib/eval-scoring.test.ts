@@ -1,5 +1,13 @@
 import { expect, it } from "vitest";
-import { checkOutcome, matchSuggestions, validCuisineFilter, meetsDeliveryRequest } from "../../scripts/eval-scoring";
+import { checkOutcome, matchSuggestions, validCuisineFilter, meetsDeliveryRequest, relevantDish } from "../../scripts/eval-scoring";
+
+it("distinguishes variants and close substitutes from unrelated meals", () => {
+  expect(relevantDish("chicken biryani", { name: "Hyderabadi Chicken Biryani (Large)", exactMatch: true })).toBe(true);
+  expect(relevantDish("chicken biryani", { name: "Chicken Kathi Roll", exactMatch: true })).toBe(false);
+  expect(relevantDish("chicken biryani", { name: "Idli Sambar", exactMatch: false })).toBe(false);
+  expect(relevantDish("egg fried rice", { name: "Crab Masala", exactMatch: false })).toBe(false);
+  expect(relevantDish("egg fried rice", { name: "Schezwan Fried Rice", exactMatch: false })).toBe(true);
+});
 
 it("allows broad discovery but rejects malformed explicit cuisine filters", () => {
   expect(validCuisineFilter({ query: "rice" })).toBe(true);

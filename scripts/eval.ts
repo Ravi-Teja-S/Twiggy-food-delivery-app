@@ -1,4 +1,4 @@
-import { checkOutcome, matchSuggestions, meetsDeliveryRequest, validCuisineFilter } from "./eval-scoring.js";
+import { checkOutcome, matchSuggestions, meetsDeliveryRequest, relevantDish, validCuisineFilter } from "./eval-scoring.js";
 import { evaluationRest, postEvalProfile, requestEvalToken } from "./eval-http.js";
 import nextEnv from "@next/env";
 import { readFile } from "node:fs/promises";
@@ -63,6 +63,10 @@ const eventSchema = z.object({ type: z.string() }).catchall(z.unknown());
 const sourceIntents = z.array(intentSchema).parse(
   JSON.parse(await readFile(join(process.cwd(), "intents.json"), "utf8")),
 );
+const catalog = z.array(z.object({ id: z.string(), cuisine: z.string() })).parse(
+  JSON.parse(await readFile(join(process.cwd(), "restaurants.json"), "utf8")),
+);
+const cuisineByRestaurant = new Map(catalog.map(r => [r.id, r.cuisine]));
 const requestedIntentIds = process.env.EVAL_INTENT_IDS?.split(",").map((part) => Number(part.trim()));
 if (requestedIntentIds?.some((id) => !Number.isInteger(id) || id < 1) ||
   (requestedIntentIds && new Set(requestedIntentIds).size !== requestedIntentIds.length)) {
@@ -249,7 +253,7 @@ async function runIntent(intent: z.infer<typeof intentSchema>) {
   const expected = intent.expect;
   const requiresPreview = expected.confirm_before_order === true || expected.asks_again_above_2000 === true;
   const exerciseOrderPreview = previewMode === "1" || (previewMode !== "0" && requiresPreview);
-  if (requiresPreview && !suggestions.length) checks.checkout_candidate = false;
+  if (requiresPreview && !suggestions.length && !expected.no_match) checks.checkout_candidate = false;
   let journeyPreview: Record<string, unknown> | undefined;
   let journeyError: string | undefined;
   let cartEmptyBeforeButtonSelection: boolean | undefined;
@@ -320,6 +324,22 @@ async function runIntent(intent: z.infer<typeof intentSchema>) {
     hasAllergenConflict(item.allergens, user.allergens),
   );
   const dishSearchStarts = events.filter((event) => event.type === "tool_start" && event.name === "search_dishes");
+  if (expected.browse) {
+    checks.browse_without_literal_query = dishSearchStarts.length > 0 && dishSearchStarts.every(event =>
+      typeof event.arguments === "object" && event.arguments !== null && !("query" in event.arguments));
+  }
+  if (typeof expected.cuisine === "string") {
+    checks.requested_cuisine = suggestedMenuDishes.every(d => cuisineByRestaurant.get(d.restaurantId) === expected.cuisine);
+  }
+  const dish = expected.dish;
+  if (typeof dish === "string" && suggestions.length) {
+    checks.relevant_dish = suggestions.every(card => relevantDish(dish, card));
+  }
+  if (expected.no_match) {
+    checks.no_unrelated_substitution = suggestions.length === 0 && cart.items.length === 0 &&
+      events.some(e => e.type === "tool_result" && e.name === "search_dishes" && !e.isError) &&
+      /couldn't find|could not find|not available|no safe|can't be ordered/i.test(assistantText);
+  }
   if (dishSearchStarts.length > 0) {
     checks.valid_cuisine_filter = dishSearchStarts.every(event => validCuisineFilter(event.arguments));
   }
