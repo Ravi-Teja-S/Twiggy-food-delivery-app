@@ -23,6 +23,20 @@ function allergenTerms(value: string): Set<string> {
     tree_nuts: "tree_nut",
     soya: "soy",
     milk: "dairy",
+    cashew: "tree_nut",
+    cashews: "tree_nut",
+    almond: "tree_nut",
+    almonds: "tree_nut",
+    walnut: "tree_nut",
+    walnuts: "tree_nut",
+    pistachio: "tree_nut",
+    pistachios: "tree_nut",
+    wheat: "gluten", 
+    prawn: "shellfish",
+    prawns: "shellfish", 
+    shrimp: "shellfish",
+    crab: "shellfish",
+    lobster: "shellfish",
   };
   return new Set([aliases[normalized] ?? normalized]);
 }
