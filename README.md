@@ -44,6 +44,26 @@ Latest local evidence: 171 unit tests passed; competition and browser session su
 
 The MCP server exposes 12 public commerce tools with typed schemas. MCP uses bearer sessions; REST uses authenticated web sessions. Commerce queries are scoped by user ID. Models cannot place orders directly in Genie. Placement rechecks ownership, expiry, cart fingerprint, destination, limits, diet, allergens, serviceability, and restaurant availability.
 
+### Create a bearer token
+
+Create or use a Twiggy account, then request an MCP credential from `/api/auth/mcp/token`:
+
+```powershell
+$body = @{ email = "you@example.com"; password = "your-password" } | ConvertTo-Json
+$token = (Invoke-RestMethod -Method Post `
+  -Uri "http://localhost:3000/api/auth/mcp/token" `
+  -ContentType "application/json" -Body $body).token
+```
+
+Use the token only in the `Authorization` header. The MCP endpoint is `http://localhost:3000/mcp` and uses Streamable HTTP. Do not send browser cookies to MCP.
+
+```powershell
+Invoke-WebRequest -Method Post -Uri "http://localhost:3000/mcp" `
+  -Headers @{ Authorization = "Bearer $token"; Accept = "application/json, text/event-stream" }
+```
+
+For automated disposable-environment coverage, run `npm run test:competition` for MCP discovery, city-only profiles, cart edits, stale proposals, checkout, and isolation. Run `npm run test:sessions` for Chrome persistence, bearer revocation, cookie isolation, recovery, and restored cart-edit controls.
+
 ## Known limitations
 
 - Live language quality depends on Sarvam and its configured model.
