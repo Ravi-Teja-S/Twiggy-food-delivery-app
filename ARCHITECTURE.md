@@ -20,6 +20,28 @@ flowchart LR
 
 `src/lib/agent.ts` is a bounded ReAct-style orchestrator around Sarvam Chat Completions:
 
+```mermaid
+flowchart TD
+  User[Diner request] --> Context[Build Conversation context]
+  Context --> Route{Deterministic shortcut?}
+  Route -->|Yes| Local[Handle clear follow-up or cart control]
+  Route -->|No| Model[Sarvam bounded tool loop]
+  Model --> Tools[Typed tools: search, cart, preview, orders]
+  Tools --> Commerce[Commerce + guardrails]
+  Commerce --> Result[Verified tool result]
+  Result --> Model
+  Model --> Answer[Answer diner]
+  Local --> Answer
+  Answer --> Decision{Cart edit proposed?}
+  Decision -->|No| Done[End turn]
+  Decision -->|Yes| Review[Apply change / Keep my cart]
+  Review --> Check[Lock, snapshot, ownership, policy checks]
+  Check -->|Approved| Mutate[Update cart; invalidate preview]
+  Check -->|Rejected or stale| Safe[No mutation; recovery message]
+  Mutate --> Done
+  Safe --> Done
+```
+
 - **Input context:** current Conversation, Search City, visible suggestions, cart snapshot, Shopping Constraints, and relevant profile state.
 - **Routing:** deterministic shortcuts handle clear follow-ups and explicit cart controls; unresolved requests are sent to Sarvam without a second classifier.
 - **Tools:** Sarvam receives the 12 typed commerce tools from `tool-specs.ts`. Tool calls are sequential, validated with Zod, and executed by server code.
