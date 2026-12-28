@@ -99,6 +99,13 @@ it("keeps an open preview when the diner asks a question", async () => {
   }
 });
 
+it("answers a spice question from the cart without saving a preference", async () => {
+  mocks.query.mockClear();
+  mocks.cart.mockResolvedValue({ items: [{ id: "D1", name: "Masala Dosa", spiceLevel: 2, allergens: [] }] });
+  expect(await reply("is the dosa spicy")).toContain("spice level 2 out of 5");
+  expect(mocks.query.mock.calls.some(([sql]) => sql.includes("INSERT INTO user_shopping_state"))).toBe(false);
+});
+
 it("offers a cancel button only for orders that can still be cancelled", async () => {
   mocks.orders.mockResolvedValue([
     { id: "a", status: "PLACED", totalAmount: 100 },

@@ -704,10 +704,11 @@ async function runGenieTurnUnlocked(
   const budgetFromText = parseExplicitBudget(input.text);
   const previousCycle = await getShoppingCycleState(user.id);
   const followUp = parseFollowUp(input.text);
+  const dishQuestion = /^(?:(?:is|are|does) (?:the|this|that|it|my)\b.*\b(?:spicy|have|contains?|allergens?)\b|how spicy\b|what allergens\b)/i.test(input.text.trim());
   const removal = input.text.trim().match(
     /^(?:(?:can|could|would) you )?(?:please )?(?:remove|delete|take out) (?:the )?(.+?)(?: from (?:my |the )?cart)?(?: please)?[.!?]*$/i,
   );
-  const detected = removal ? {} : parseCycleConstraints(input.text);
+  const detected = dishQuestion || removal ? {} : parseCycleConstraints(input.text);
   if (followUp?.kind === "refine" && followUp.mild) detected.spicy = false;
   let shoppingCycle: ShoppingCycleState = {
     ...previousCycle,
@@ -828,6 +829,10 @@ async function runGenieTurnUnlocked(
     const summary = cart.items.length ? `New total ₹${cart.totalAmount}. Review your cart before checkout.` : "Your cart is now empty.";
     return finishReply(`Removed ${item.quantity} × ${item.name}. ${summary}`, 1);
   }
+  if (dishQuestion && cartBefore.items.length > 0) {
+    return finishReply(cartBefore.items.map(i =>
+      `${i.name}: spice level ${i.spiceLevel} out of 5, listed allergens: ${i.allergens.join(", ") || "none"}.`).join("\n"));
+  }
   if (followUp?.kind === "restaurant") {
     return finishReply(restaurantReply(activeSuggestions ?? [], followUp.index));
   }
@@ -840,7 +845,7 @@ async function runGenieTurnUnlocked(
     const count = followUp.count;
     if (count < 1 || count > 50) return finishReply("Please choose a quantity between 1 and 50.");
     const item = cartBefore.items[0];
-    if (activeSuggestions?.length && (!item || activeSuggestions.some(c => c.id !== item.id))) {
+    if (activeSuggestions?.length && (!item || !activeSuggestions.some(c => c.id === item.id))) {
       return finishReply("Tap the dish you want and set its quantity to " + count + " on the card. Your cart hasn't changed.");
     }
     if (!item) return finishReply("Which dish would you like " + count + " of?");
@@ -1031,10 +1036,11 @@ async function runGenieTurnUnlocked(
     emit({ type: "text", text });
   };
   const buildRecommendationReply = (modelContent?: string | null, truncated = false) => {
-    // A question about an open preview is not a failed dish search.
-    if (session.pending_confirmation_id && !menuSearchCompleted && !isFoodDiscoveryRequest(input.text)) {
+    // With a cart in progress, other messages are not failed dish searches.
+    if (cartBefore.items.length > 0 && !isFoodDiscoveryRequest(input.text) &&
+        !recommendations.size && !blockedExactMatches.size) {
       return {
-        text: modelContent?.trim() || "Your preview is still open. What would you like to change?",
+        text: (!menuSearchCompleted && modelContent?.trim()) || "I didn't catch that. What would you like to change or order?",
         suggestions: undefined,
       };
     }
