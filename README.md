@@ -64,6 +64,25 @@ Invoke-WebRequest -Method Post -Uri "http://localhost:3000/mcp" `
 
 For automated disposable-environment coverage, run `npm run test:competition` for MCP discovery, city-only profiles, cart edits, stale proposals, checkout, and isolation. Run `npm run test:sessions` for Chrome persistence, bearer revocation, cookie isolation, recovery, and restored cart-edit controls.
 
+### Competition token flow
+
+The competition evaluator creates a fresh diner and bearer token in one cookie-free request. It does not use `/api/auth/mcp/token` or an existing account:
+
+```powershell
+$profile = @{
+  diet = "veg"
+  city = "Pune"
+  allergens = @("milk")
+  budget = 750
+} | ConvertTo-Json
+
+$token = (Invoke-RestMethod -Method Post `
+  -Uri "http://localhost:3000/api/eval/token" `
+  -ContentType "application/json" -Body $profile).token
+```
+
+The response is `201` with only `{ "token": "..." }` and no cookie. The evaluator uses that bearer token for both REST and `/mcp`, then verifies profile, catalog, cart, serviceability, preview, approval, and isolation rules. `city` is the delivery location; address and map coordinates are intentionally optional for city-only competition profiles.
+
 ## Known limitations
 
 - Live language quality depends on Sarvam and its configured model.
