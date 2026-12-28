@@ -16,6 +16,18 @@ flowchart LR
 
 `src/lib/commerce.ts` is the server-side commerce boundary. The model interprets intent and proposes actions; typed tools, transactions, and guardrails decide what can happen.
 
+## AI agent design
+
+`src/lib/agent.ts` is a bounded ReAct-style orchestrator around Sarvam Chat Completions:
+
+- **Input context:** current Conversation, Search City, visible suggestions, cart snapshot, Shopping Constraints, and relevant profile state.
+- **Routing:** deterministic shortcuts handle clear follow-ups and explicit cart controls; unresolved requests are sent to Sarvam without a second classifier.
+- **Tools:** Sarvam receives the 12 typed commerce tools from `tool-specs.ts`. Tool calls are sequential, validated with Zod, and executed by server code.
+- **Cart questions:** `view_cart` is the factual source of truth. Answers distinguish listed allergens from unknown ingredients and never persist an inferred preference.
+- **Cart edits:** model-proposed edits become expiring, Conversation-bound proposals. The UI requires **Apply change** or **Keep my cart**.
+- **Authority:** the model cannot bypass ownership, cart snapshots, diet/allergen checks, budget, serviceability, preview expiry, or Order Approval. It cannot place an order from Genie.
+- **Failure handling:** malformed, timed-out, stale, duplicate, or unsafe actions fail closed and return a recovery step; mutations are not silently replayed.
+
 ## Cart-aware Genie flow
 
 1. Deterministic shortcuts handle clear quantity, removal, and common follow-up requests.
