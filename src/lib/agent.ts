@@ -704,7 +704,10 @@ async function runGenieTurnUnlocked(
   const budgetFromText = parseExplicitBudget(input.text);
   const previousCycle = await getShoppingCycleState(user.id);
   const followUp = parseFollowUp(input.text);
-  const detected = parseCycleConstraints(input.text);
+  const removal = input.text.trim().match(
+    /^(?:(?:can|could|would) you )?(?:please )?(?:remove|delete|take out) (?:the )?(.+?)(?: from (?:my |the )?cart)?(?: please)?[.!?]*$/i,
+  );
+  const detected = removal ? {} : parseCycleConstraints(input.text);
   if (followUp?.kind === "refine" && followUp.mild) detected.spicy = false;
   let shoppingCycle: ShoppingCycleState = {
     ...previousCycle,
@@ -757,7 +760,7 @@ async function runGenieTurnUnlocked(
     effectiveUser = applyShoppingConstraints(user, shoppingCycle);
     cartBefore = await viewCart(user.id);
   }
-  if (!input.sessionId && cartBefore.items.length > 0) {
+  if (!input.sessionId && !removal && cartBefore.items.length > 0) {
     if (!/\b(?:continue|keep this cart|use this cart)\b/i.test(input.text)) {
       const question = "You already have an active cart. Would you like to continue with it or start over?";
       await saveMessage(sessionId, { role: "assistant", content: question });
@@ -797,6 +800,33 @@ async function runGenieTurnUnlocked(
   }
   if (cartBefore.items.length > 0 && /^keep (?:it|this|the cart)[.!]*$/i.test(message)) {
     return finishReply("Your cart is unchanged. What else would you like?");
+  }
+  if (removal?.[1]) {
+    const items = cartBefore.items;
+    if (!items.length) return finishReply("Your cart is already empty.");
+    const target = normalizeDishSearch(removal[1]);
+    const exact = items.filter(i => normalizeDishSearch(i.name) === target || i.id.toLowerCase() === target);
+    const matches = exact.length ? exact : items.filter(i =>
+      target && (" " + normalizeDishSearch(i.name) + " ").includes(" " + target + " "));
+    const [item] = matches;
+    if (!item || matches.length !== 1) {
+      return finishReply("Which whole dish should I remove? " + items.map(i => i.name).join(", ") + ". Your cart is unchanged.");
+    }
+    const args = { dishId: item.id };
+    emit({ type: "tool_start", name: "remove_cart_item", arguments: args });
+    let result;
+    try {
+      result = await executeAgentTool("remove_cart_item", args, effectiveUser);
+    } catch (error) {
+      const reason = error instanceof HttpError ? error.message : "I couldn't verify the removal. Please check your cart.";
+      emit({ type: "tool_result", name: "remove_cart_item", result: { error: reason }, isError: true });
+      return finishReply(reason, 1);
+    }
+    const cart = result.cart as typeof cartBefore;
+    emit({ type: "tool_result", name: "remove_cart_item", result, isError: false });
+    emit({ type: "cart", cart });
+    const summary = cart.items.length ? `New total ₹${cart.totalAmount}. Review your cart before checkout.` : "Your cart is now empty.";
+    return finishReply(`Removed ${item.quantity} × ${item.name}. ${summary}`, 1);
   }
   if (followUp?.kind === "restaurant") {
     return finishReply(restaurantReply(activeSuggestions ?? [], followUp.index));
@@ -1238,6 +1268,11 @@ async function runGenieTurnUnlocked(
         !activeSuggestions?.some(d => d.id === (parsedArguments as { dishId?: unknown } | null)?.dishId)) {
         isError = true;
         cancelReply = "Which dish should I add? Ask me for options first, then tell me which one and how many.";
+        toolResult = { error: cancelReply };
+      } else if (call.name === "remove_cart_item") {
+        // Explicit removals are resolved against the current cart before model calls.
+        isError = true;
+        cancelReply = "Please say “remove” followed by the dish name. Your cart hasn't changed.";
         toolResult = { error: cancelReply };
       } else if (call.name === "cancel_order") {
         const args = toolInputSchemas.cancel_order.safeParse(parsedArguments);

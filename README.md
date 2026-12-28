@@ -30,17 +30,45 @@ There are no shared, pre-seeded accounts.
 
 **Browser:** choose **Create account** and enter any unused email, a password of 10 or more characters, diet, city, address and allergens. To check out, set a delivery pin under **Delivery addresses**.
 
-**MCP or API testing:** create a fresh diner and token.
+### Get a bearer token for an existing Twiggy account
+
+Run these commands in PowerShell using your account on the [public Twiggy app](https://twiggy-food-delivery-app.vercel.app). The password prompt hides your input.
 
 ```powershell
-$base = "http://localhost:3000"
+$base = "https://twiggy-food-delivery-app.vercel.app"
+$email = Read-Host "Twiggy email"
+$password = Read-Host "Twiggy password" -AsSecureString
+$token = $null
+try {
+    $body = @{
+        email = $email
+        password = [System.Net.NetworkCredential]::new("", $password).Password
+    } | ConvertTo-Json
+    $token = (Invoke-RestMethod -Method Post -Uri "$base/api/auth/mcp/token" -ContentType "application/json; charset=utf-8" -Body $body -ErrorAction Stop).token
+} finally {
+    Remove-Variable password, body -ErrorAction SilentlyContinue
+}
+```
+
+The token lasts 12 hours and uses your existing profile, cart and orders. This command displays the account email without printing the token.
+
+```powershell
+(Invoke-RestMethod -Uri "$base/api/profile" -Headers @{ Authorization = "Bearer $token" }).user.email
+```
+
+To connect an assistant, run `Set-Clipboard -Value $token` and paste it into the client's bearer token field. For a custom header, use `Authorization: Bearer <token>`. Keep the token private and clear the clipboard after pasting.
+
+To revoke a session, find its ID with `GET /api/auth/sessions`, then send `DELETE /api/auth/sessions` with `{"sessionId":"<id>"}`.
+
+### Create a fresh evaluation diner and token
+
+```powershell
+$base = "https://twiggy-food-delivery-app.vercel.app"
 $body = @{ diet = "veg"; allergens = @("peanut"); city = "Bengaluru"; budget = 500 } | ConvertTo-Json
 $token = (Invoke-RestMethod -Method Post -Uri "$base/api/eval/token" -ContentType "application/json" -Body $body).token
 ```
 
 `diet` is `veg`, `jain`, `eggetarian` or `nonveg`. Every call creates a new diner with an empty cart. The token lasts 12 hours.
-
-**Registered diner on an assistant:** `POST /api/auth/mcp/token` with `{"email","password"}` returns a token. Revoke one session with `GET` then `DELETE /api/auth/sessions` (`{"sessionId":"<id>"}`).
 
 ## Connect an MCP client
 
@@ -52,6 +80,7 @@ Send `Authorization: Bearer <token>` on every request. With MCP Inspector, run `
 | `search_restaurants` | Browse restaurants |
 | `get_menu` | One restaurant's menu with orderability per dish |
 | `add_to_cart` | Add a selected dish |
+| `remove_cart_item` | Remove all units of one dish using its `dishId` from `view_cart`. Preview again before checkout. |
 | `replace_cart_item` | Swap a dish within the same restaurant |
 | `view_cart` | Read the cart |
 | `preview_order` | Create a confirmation ID for the exact cart and destination |
@@ -71,7 +100,7 @@ For the next search page, send `{ ...result.searchContext, cursor: result.nextCu
 | Single-use, expiring order confirmation | Done | `previewOrder`, `placeOrder` |
 | Extra approval above ₹2,000 | Done | `placeOrder` |
 | Restaurant descriptions kept from the model | Done | `agent.ts`, `mcp-server.ts` |
-| MCP server, 10 tools with input and output schemas | Done | `src/lib/mcp-server.ts` |
+| MCP server, 11 tools with input and output schemas | Done | `src/lib/mcp-server.ts` |
 | Genie chat with streaming and tool trace | Done | `src/lib/agent.ts` |
 | Indian-language and code-mixed dish requests | Done, model dependent | `agent.ts` system prompt |
 | Order status and tracking | Simulated | Status follows elapsed time |

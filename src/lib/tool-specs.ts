@@ -5,6 +5,7 @@ import {
   getMenu,
   previewOrder,
   replaceCartItem,
+  updateCartItemQuantity,
   searchDishes,
   searchRestaurants,
   trackOrder,
@@ -37,6 +38,9 @@ export const toolInputSchemas = {
     quantity: z.number().int().min(1).max(50).optional().describe("Replacement quantity. Omit to preserve the original count."),
     budgetLimit,
   }),
+  remove_cart_item: z.strictObject({
+    dishId: z.string().trim().min(1).max(32).describe("Exact cart.items[].id from view_cart. Removes all units of this dish."),
+  }),
   view_cart: z.object({}),
   preview_order: z.object({ budgetLimit }),
   place_order: z.object({
@@ -58,6 +62,7 @@ export const toolDescriptions = {
   search_restaurants: "Browse restaurants. Show restaurants[].name, cuisine, rating and etaMinutes. Use an open result's id for get_menu. Recheck individual dishes against preferences.",
   get_menu: `Read restaurant and its full dishes array. Check restaurant.isOpen and reapply search filters. prepMinutes excludes travel. ${safety}`,
   add_to_cart: `Only after the diner selects a previewed dish and asks to add it. Never retry blindly. ${cartResult} Ask whether to browse more or check out.`,
+  remove_cart_item: `Only remove a whole dish on explicit request. Use view_cart first and ask if ambiguous. Never use for a partial decrease. ${cartResult}`,
   replace_cart_item: `Only for a requested swap. First view_cart and verify the replacement on the same menu. ${cartResult}`,
   view_cart: `Read the current cart before edits or checkout. Empty items means no order to preview. ${cartResult}`,
   preview_order: "Review checkout without placing an order. Show restaurantName, items with quantities, totalAmount in INR, etaMinutes and deliveryLocation (address and city). Ask for explicit approval. If requiresAdditionalConfirmation, ask separately for additional approval. Refresh after expiry or any cart or destination change.",
@@ -68,7 +73,7 @@ export const toolDescriptions = {
 
 // Cart additions and placement belong to the UI and server approval flow.
 const chatTools = [
-  "search_dishes", "search_restaurants", "get_menu", "add_to_cart", "replace_cart_item",
+  "search_dishes", "search_restaurants", "get_menu", "add_to_cart", "replace_cart_item", "remove_cart_item",
   "view_cart", "preview_order", "track_order", "cancel_order",
 ] as const satisfies readonly CommerceToolName[];
 
@@ -124,6 +129,10 @@ export async function executeAgentTool(
           budgetLimit,
         ),
       };
+    }
+    case "remove_cart_item": {
+      const { dishId } = toolInputSchemas.remove_cart_item.parse(rawInput);
+      return { cart: await updateCartItemQuantity(user, dishId, 0) };
     }
     case "view_cart":
       toolInputSchemas.view_cart.parse(rawInput);

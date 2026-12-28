@@ -5,7 +5,7 @@ import { evaluationRest, postEvalProfile, requestEvalToken } from "./eval-http.j
 import { withCompetitionService } from "./competition-service.js";
 
 const profile = { diet: "veg", city: "Pune", allergens: ["milk"], budget: 750 };
-const tools = ["search_dishes", "search_restaurants", "get_menu", "add_to_cart", "replace_cart_item",
+const tools = ["search_dishes", "search_restaurants", "get_menu", "add_to_cart", "replace_cart_item", "remove_cart_item",
   "view_cart", "preview_order", "place_order", "track_order", "cancel_order"];
 
 await withCompetitionService(async (baseUrl, db) => {
@@ -95,6 +95,26 @@ await withCompetitionService(async (baseUrl, db) => {
              ('paneer', 'test', 'Paneer', 'veg', false, 1, '{dairy}', 100, 10, 4),
              ('chicken', 'test', 'Chicken', 'nonveg', false, 1, '{}', 100, 10, 4);
     `);
+    const approved = (confirmationId: unknown) => ({ confirmationId, deliveryConfirmed: true });
+    const removal = await diner("nonveg");
+    await removal.call("add_to_cart", { dishId: "rice", quantity: 2 });
+    await removal.call("add_to_cart", { dishId: "chicken" });
+    const prior = await removal.call("preview_order");
+    await a.call("remove_cart_item", { dishId: "rice" }, /no active cart|not in the active cart/i);
+    const remaining = await removal.call("remove_cart_item", { dishId: "rice" });
+    assert.equal((await removal.rest("cart")).cart.totalAmount, 100);
+    assert.deepEqual(remaining.cart, (await removal.rest("cart")).cart);
+    await removal.call("remove_cart_item", { dishId: "rice" }, /not in the active cart/i);
+    await removal.call("add_to_cart", { dishId: "rice", quantity: 2 });
+    await removal.rejectApproval(approved(prior.confirmationId), /invalid/);
+    await removal.call("remove_cart_item", { dishId: "chicken" });
+    await removal.call("remove_cart_item", { dishId: "rice" });
+    const empty = (await removal.rest("cart")).cart;
+    assert.deepEqual(empty.items, []);
+    assert.equal(empty.totalAmount, 0);
+    assert.equal(empty.restaurantId, null);
+    console.log("Passed cart removal, ownership and preview invalidation");
+
     await a.call("add_to_cart", { dishId: "chicken" }, /saved diet/);
     await a.call("add_to_cart", { dishId: "paneer" }, /allergen/);
     assert.deepEqual((await a.rest("cart")).cart.items, []);
@@ -110,7 +130,6 @@ await withCompetitionService(async (baseUrl, db) => {
     assert.equal((await b.rest("profile")).user.budget, 900);
     console.log("Passed diet, allergen, profile and cart isolation");
 
-    const approved = (confirmationId: unknown) => ({ confirmationId, deliveryConfirmed: true });
     await a.call("place_order", { deliveryConfirmed: true }, /confirmationId/i);
     await a.rest("orders/place", "POST", { deliveryConfirmed: true }, 400);
     const expired = await a.rest("orders/preview", "POST", {});

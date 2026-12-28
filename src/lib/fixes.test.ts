@@ -3,12 +3,13 @@ import { runGenieTurn, type GenieEvent } from "./agent";
 import { hasAllergenConflict } from "./guardrails";
 import { sarvamTools } from "./tool-specs";
 
-const mocks = vi.hoisted(() => ({ query: vi.fn(), cart: vi.fn(), orders: vi.fn(), add: vi.fn() }));
+const mocks = vi.hoisted(() => ({ query: vi.fn(), cart: vi.fn(), orders: vi.fn(), update: vi.fn(), add: vi.fn() }));
 vi.mock("./db", () => ({ query: mocks.query, withUserLock: (_id: string, run: () => unknown) => run() }));
-vi.mock("./commerce", () => ({ viewCart: mocks.cart, listOrders: mocks.orders, addToCart: mocks.add }));
+vi.mock("./commerce", () => ({ viewCart: mocks.cart, updateCartItemQuantity: mocks.update, listOrders: mocks.orders, addToCart: mocks.add }));
 
 let seen: GenieEvent[] = [];
 beforeEach(() => {
+  mocks.update.mockReset();
   mocks.query.mockImplementation((sql: string) => ({ rows: sql.includes("FROM chat_sessions") ? [{ id: "s" }] : [] }));
   mocks.cart.mockResolvedValue({ items: [{ id: "D1", name: "Masala Dosa" }] });
 });
@@ -20,6 +21,23 @@ async function reply(text: string) {
   seen = events;
   return events.find(e => e.type === "text")?.text;
 }
+
+it("removes the requested dish and refreshes the Genie cart without a model call", async () => {
+  const rice = { id: "D2", name: "Rice", quantity: 1 };
+  mocks.cart.mockResolvedValue({ items: [{ id: "D1", name: "Masala Dosa", quantity: 2 }, rice] });
+  const cart = { items: [rice], totalAmount: 100 };
+  mocks.update.mockResolvedValue(cart);
+  expect(await reply("Please remove the dosa from my cart")).toContain("Removed 2 × Masala Dosa");
+  expect(mocks.update).toHaveBeenCalledWith(expect.objectContaining({ id: "u" }), "D1", 0);
+  expect(seen).toContainEqual({ type: "cart", cart });
+  expect(sarvamTools.map(t => t.function.name)).toContain("remove_cart_item");
+});
+
+it.each(["remove dosa", "remove one masala dosa", "remove coffee"])("does not guess for %s", async text => {
+  mocks.cart.mockResolvedValue({ items: [{ name: "Masala Dosa", id: "D1" }, { name: "Plain Dosa", id: "D2" }] });
+  expect(await reply(text)).toContain("unchanged");
+  expect(mocks.update).not.toHaveBeenCalled();
+});
 
 it.each([["cashew", "tree_nut"], ["wheat", "gluten"], ["prawn", "shellfish"]])("maps %s to %s", (saved, listed) => {
   expect(hasAllergenConflict([listed], [saved])).toBe(true);

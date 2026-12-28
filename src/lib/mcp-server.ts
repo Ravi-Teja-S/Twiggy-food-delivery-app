@@ -7,6 +7,7 @@ import {
   placeOrder,
   previewOrder,
   replaceCartItem,
+  updateCartItemQuantity,
   searchDishes,
   searchRestaurants,
   trackOrder,
@@ -197,6 +198,24 @@ export function createTwiggyMcpServer(user: AuthenticatedUser): McpServer {
         return success({
           cart: await replaceCartItem(user, existingDishId, replacementDishId, quantity, budgetLimit),
         });
+      } catch (error) {
+        return failure(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "remove_cart_item",
+    {
+      title: "Remove cart item",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+      description: toolDescriptions.remove_cart_item,
+      inputSchema: toolInputSchemas.remove_cart_item,
+      outputSchema: z.object({ cart: cartSchema }),
+    },
+    async ({ dishId }) => {
+      try {
+        return success({ cart: await updateCartItemQuantity(user, dishId, 0) });
       } catch (error) {
         return failure(error);
       }

@@ -220,23 +220,27 @@ export async function abandonActiveCart(userId: string): Promise<void> {
   });
 }
 
+async function invalidatePreviews(client: PoolClient, userId: string) {
+  await client.query(
+    "UPDATE order_confirmations SET used_at = COALESCE(used_at, now()) WHERE user_id = $1 AND used_at IS NULL",
+    [userId],
+  );
+  await client.query(
+    `UPDATE chat_sessions
+     SET pending_confirmation_id = NULL, pending_high_value_amount = NULL, updated_at = now()
+     WHERE user_id = $1 AND pending_confirmation_id IS NOT NULL`,
+    [userId],
+  );
+}
+
 export async function cancelActiveCartAndPreview(userId: string): Promise<Cart> {
   return inTransaction(async (client) => {
+    await invalidatePreviews(client, userId);
     const cartResult = await client.query<{ id: string }>(
       "SELECT id FROM carts WHERE user_id = $1 AND status = 'ACTIVE' FOR UPDATE",
       [userId],
     );
     const cart = cartResult.rows[0];
-    await client.query(
-      "UPDATE order_confirmations SET used_at = COALESCE(used_at, now()) WHERE user_id = $1 AND used_at IS NULL",
-      [userId],
-    );
-    await client.query(
-      `UPDATE chat_sessions
-       SET pending_confirmation_id = NULL, pending_high_value_amount = NULL, updated_at = now()
-       WHERE user_id = $1 AND pending_confirmation_id IS NOT NULL`,
-      [userId],
-    );
     if (cart) {
       await client.query("UPDATE carts SET status = 'ABANDONED', updated_at = now() WHERE id = $1", [cart.id]);
     }
@@ -632,6 +636,8 @@ export async function updateCartItemQuantity(
   const state = readShoppingConstraints(stateResult.rows[0]?.constraints);
 
   return inTransaction(async (client) => {
+    // Lock confirmations before the cart, as in checkout. Errors roll back both changes.
+    if (quantity === 0) await invalidatePreviews(client, user.id);
     const cartResult = await client.query<{ id: string }>(
       "SELECT id FROM carts WHERE user_id = $1 AND status = 'ACTIVE' FOR UPDATE",
       [user.id],
