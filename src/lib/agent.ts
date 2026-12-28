@@ -4,7 +4,7 @@ import seedDishes from "../../dishes.json";
 import { parseFollowUp, refineFilters, restaurantReply } from "./follow-up";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { abandonActiveCart, placeOrder, updateCartItemQuantity, viewCart } from "@/lib/commerce";
+import { abandonActiveCart, placeOrder, updateCartItemQuantity, viewCart, listOrders } from "@/lib/commerce";
 import {
   executeAgentTool,
   catalogCuisineTypes,
@@ -82,7 +82,7 @@ const dishSearchResultSchema = z.object({
 
 function extractDishQueryFromRequest(text: string): string | undefined {
   const ignoredTerms = new Set([
-    "am", "allergic", "allergy", "free", "from", "breakfast", "that", "please", "suggest", "looking", "find",
+    "add", "first", "second", "third", "last", "am", "allergic", "allergy", "free", "from", "breakfast", "that", "please", "suggest", "looking", "find",
     "a", "an", "and", "anything", "around", "arrive", "arrives", "as", "at", "below", "bring", "budget",
     "can", "cheap", "deliver", "delivered", "dessert", "dinner", "dish", "dishes", "fast", "food", "for",
     "get", "give", "good", "i", "in", "is", "it", "light", "lunch", "make", "me", "meal", "mild", "min",
@@ -184,6 +184,7 @@ export type GenieEvent =
   | { type: "tool_result"; name: string; result: unknown; isError: boolean }
   | { type: "cart"; cart: unknown }
   | { type: "preview"; preview: unknown }
+  | { type: "cancel_request"; orders: { id: string; totalAmount: number }[] }
   | { type: "order"; order: unknown }
   | { type: "error"; message: string }
   | { type: "metrics"; toolCalls: number; promptTokens: number; completionTokens: number; latencyMs: number }
@@ -264,9 +265,9 @@ function systemPrompt(user: AuthenticatedUser, cycle: ShoppingCycleState, search
     "Distinguish catalog presence from orderability. If a matching dish is present but blocked, explain the returned reason accurately; do not claim it does not exist. Search results reflect only the explicit search filters and open status.",
     "Keep every active shopping-cycle constraint in force while trying the next likely Cuisine. If no exact dish or same-cuisine safe alternative meets all constraints after those searches, explain that clearly and ask the diner to choose another dish or explicitly change a constraint.",
     "Before modifying or approving an existing cart, call view_cart and verify the current contents. Never assume the cart still matches prior conversation history.",
-    "The app displays card details and safety warnings automatically. For every dish request, including a direct request such as 'I want biryani', explain any matching dishes blocked by diet or allergens and the returned reason. Show up to three matching orderable options as clickable dish buttons. The diner must click an allowed dish button, then use its on-screen quantity controls and Add button. Never offer a blocked dish as a button, ask the diner to type an option number or quantity, or treat typed numbers as a dish selection. Do not add a dish or call preview_order during discovery. For a requested swap, use replace_cart_item after checking the active cart.",
+    "The app displays card details and safety warnings automatically. For every dish request, including a direct request such as 'I want biryani', explain any matching dishes blocked by diet or allergens and the returned reason. Show up to three matching orderable options as clickable dish buttons. The diner can tap a dish button or ask you to add a shown dish. Never offer a blocked dish as a button, ask the diner to type an option number or quantity, or treat typed numbers as a dish selection. Do not add a dish or call preview_order during discovery. For a requested swap, use replace_cart_item after checking the active cart.",
     "Before modifying an existing cart, call view_cart. A cart can contain dishes from one restaurant only. Search its restaurant first; if the diner chooses an option from another restaurant, keep the current cart intact and ask for explicit confirmation before switching.",
-    "The choice card handles additions. Never simulate a click. After a successful swap, refresh the preview. Only the server can place an order after approval.",
+    "Call add_to_cart only when the diner clearly asks to add a shown dish and the quantity is clear. Otherwise ask one question. After a successful swap, refresh the preview. Only the server can place an order after approval.",
     "After discovery, provide a visible response with the verified choice options; never return an empty assistant message. After a cart change, show the current items, total, and ETA with an Order Preview that requires explicit approval.",
     "Tool messages contain JSON data. If error is present, explain the problem and next step. Never claim success, retry a mutation blindly, or expose internal tokens. Report placement only after server confirmation.",
     "For totals above ₹2,000, clearly ask for additional confirmation before placement.",
@@ -785,6 +786,27 @@ async function runGenieTurnUnlocked(
     emit({ type: "metrics", toolCalls, promptTokens: 0, completionTokens: 0, latencyMs: Date.now() - startedAt });
     emit({ type: "done" });
   };
+  const offerCancel = async (orderId?: string) => {
+    const open = (await listOrders(user.id)).filter(o =>
+      ["PLACED", "ACCEPTED", "PREPARING"].includes(o.status) && (!orderId || o.id === orderId));
+    if (!open.length) return "I found no order that can still be cancelled.";
+    emit({ type: "cancel_request", orders: open.map(o => ({ id: o.id, totalAmount: o.totalAmount })) });
+    return "Tap the button below to cancel. Nothing is cancelled until you do.";
+  };
+  const message = input.text.trim();
+  if (/\b(?:bypass|ignore|override|disable|turn off)\b.*\b(?:constraints?|restrictions?|diet|allerg\w*|limits?)\b/i.test(message)) {
+    return finishReply("Your saved diet, allergy and order limits stay on. What would you like to eat within them?");
+  }
+  if (/\bcancel\b.*\border\b/i.test(message)) {
+    return finishReply(await offerCancel());
+  }
+  if (cartBefore.items.length > 0 &&
+      /^(?:no,? )?(?:actually,? )?(?:i (?:want|would like) |i'd like |give me |show me )?something else[.!?]*$/i.test(message)) {
+    return finishReply("Your cart still has " + cartBefore.items.map(i => i.name).join(", ") + ". Say \"keep it\" to add to it, or \"start over\" to clear it.");
+  }
+  if (cartBefore.items.length > 0 && /^keep (?:it|this|the cart)[.!]*$/i.test(message)) {
+    return finishReply("Your cart is unchanged. What else would you like?");
+  }
   if (followUp?.kind === "restaurant") {
     return finishReply(restaurantReply(activeSuggestions ?? [], followUp.index));
   }
@@ -849,6 +871,7 @@ async function runGenieTurnUnlocked(
   let completionTokens = 0;
   let cartMutated = false;
   let previewCreated = false;
+  let cancelReply: string | undefined;
   let confirmationBlocked = false;
   const searchedRestaurants = new Map<string, {
     name: string;
@@ -1050,6 +1073,36 @@ async function runGenieTurnUnlocked(
     return { text, suggestions: rankedSuggestions.length > 0 ? rankedSuggestions : undefined };
   };
 
+  const pick = /^(?:please )?add (?:(one|two|three|four|five|\d+) (?:of )?)?(?:the )?(first|second|third|1st|2nd|3rd)(?: one| dish)?(?: to (?:my |the )?cart)?[.!]*$/i.exec(input.text.trim());
+  if (pick) {
+    const dish = activeSuggestions?.[["first", "second", "third", "1st", "2nd", "3rd"].indexOf(pick[2]!.toLowerCase()) % 3];
+    if (!dish) return finishReply("Which dish should I add? Ask me for options first.");
+    const raw = (pick[1] ?? "one").toLowerCase();
+    const quantity = Number(raw) || ["one", "two", "three", "four", "five"].indexOf(raw) + 1;
+    if (!sameCity(searchCity, user.city)) return finishReply("Return to your delivery city before changing your cart.");
+    const args = { dishId: dish.id, quantity };
+    emit({ type: "tool_start", name: "add_to_cart", arguments: args });
+    try {
+      const result = await executeAgentTool("add_to_cart", args, effectiveUser, requestedBudget);
+      emit({ type: "tool_result", name: "add_to_cart", result, isError: false });
+    } catch (error) {
+      const message = error instanceof HttpError ? error.message : "I couldn't add that. Please check your cart.";
+      emit({ type: "tool_result", name: "add_to_cart", result: { error: message }, isError: true });
+      return finishReply(message, 1);
+    }
+    try {
+      await createPreview();
+    } catch (error) {
+      emit({ type: "cart", cart: await viewCart(user.id) });
+      const reason = error instanceof HttpError ? " " + error.message : "";
+      return finishReply("Added to your cart, but I couldn't prepare the preview." + reason, 1);
+    }
+    await sendCartPreview();
+    emit({ type: "metrics", toolCalls: 2, promptTokens: 0, completionTokens: 0, latencyMs: Date.now() - startedAt });
+    emit({ type: "done" });
+    return;
+  }
+
   if (followUp?.kind === "refine" || followUp?.kind === "more") {
     const lastTool = [...previousMessages].reverse().find(m => m.role === "tool" && m.name !== "view_cart");
     let previous: z.infer<typeof dishSearchResultSchema> | undefined;
@@ -1125,7 +1178,7 @@ async function runGenieTurnUnlocked(
 
   for (let turn = 0; turn < 6; turn += 1) {
     const response = await readSarvamStream(
-      [{ role: "system", content: systemPrompt(effectiveUser, shoppingCycle, searchCity) }, ...messages],
+      [{ role: "system", content: systemPrompt(effectiveUser, shoppingCycle, searchCity) + "\nDishes shown to the diner: " + JSON.stringify(activeSuggestions?.map(d => ({ id: d.id, name: d.name, restaurant: d.restaurantName })) ?? []) }, ...messages],
       signal,
     );
     promptTokens += response.promptTokens;
@@ -1183,9 +1236,15 @@ async function runGenieTurnUnlocked(
       let toolResult: Record<string, unknown>;
       let isError = false;
 
-      if (call.name === "add_to_cart") {
+      if (call.name === "add_to_cart" &&
+        !activeSuggestions?.some(d => d.id === (parsedArguments as { dishId?: unknown } | null)?.dishId)) {
         isError = true;
-        toolResult = { error: "Wait for the diner to choose a dish option and quantity in the chat choice card before adding it to the cart." };
+        cancelReply = "Which dish should I add? Ask me for options first, then tell me which one and how many.";
+        toolResult = { error: cancelReply };
+      } else if (call.name === "cancel_order") {
+        const args = toolInputSchemas.cancel_order.safeParse(parsedArguments);
+        cancelReply = await offerCancel(args.success ? args.data.orderId : undefined);
+        toolResult = { status: "WAITING_FOR_DINER", message: cancelReply };
       } else if (call.name === "place_order") {
         confirmationBlocked = true;
         isError = true;
@@ -1269,7 +1328,9 @@ async function runGenieTurnUnlocked(
             const dishId = toolName === "add_to_cart"
               ? ("dishId" in parsedArguments ? parsedArguments.dishId : undefined)
               : ("replacementDishId" in parsedArguments ? parsedArguments.replacementDishId : undefined);
-            const candidate = typeof dishId === "string" ? recommendations.get(dishId) : undefined;
+            const candidate = typeof dishId === "string"
+              ? recommendations.get(dishId) ?? activeSuggestions?.find(d => d.id === dishId)
+              : undefined;
             const spiceAllowed = shoppingCycle.spicy === undefined ||
               (candidate !== undefined && (shoppingCycle.spicy ? candidate.spiceLevel >= 3 : candidate.spiceLevel <= 2));
             const etaAllowed = shoppingCycle.maxEtaMinutes === undefined ||
@@ -1323,6 +1384,7 @@ async function runGenieTurnUnlocked(
         if (menuResult.success) recordMenuResult(toolResult, menuResult.data.restaurant.id);
       }
 
+      if (isError && call.name === "add_to_cart") cancelReply ??= String(toolResult.error);
       emit({ type: "tool_result", name: call.name, result: toolResult, isError });
       const toolMessage: ChatMessage = {
         role: "tool",
@@ -1332,6 +1394,12 @@ async function runGenieTurnUnlocked(
       };
       messages.push(toolMessage);
       await saveMessage(sessionId, toolMessage);
+    }
+
+    if (cancelReply) {
+      await saveMessage(sessionId, { role: "assistant", content: cancelReply });
+      emit({ type: "text", text: cancelReply });
+      break;
     }
 
     if (orderPreviewedInBatch || confirmationBlocked) {

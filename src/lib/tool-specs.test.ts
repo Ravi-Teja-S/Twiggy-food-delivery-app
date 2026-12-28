@@ -23,7 +23,7 @@ it("exposes documented MCP contracts without advertising UI-only operations to G
     }
     const chat = JSON.parse(JSON.stringify(sarvamTools)) as typeof sarvamTools;
     expect(chat.map(t => t.function.name).sort()).toEqual(
-      tools.map(t => t.name).filter(n => !["place_order", "add_to_cart"].includes(n)).sort(),
+      tools.map(t => t.name).filter(n => !["place_order"].includes(n)).sort(),
     );
     for (const { function: fn } of chat) {
       expect(fn.parameters).toMatchObject({ type: "object", additionalProperties: false });

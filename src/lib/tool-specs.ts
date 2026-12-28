@@ -68,7 +68,7 @@ export const toolDescriptions = {
 
 // Cart additions and placement belong to the UI and server approval flow.
 const chatTools = [
-  "search_dishes", "search_restaurants", "get_menu", "replace_cart_item",
+  "search_dishes", "search_restaurants", "get_menu", "add_to_cart", "replace_cart_item",
   "view_cart", "preview_order", "track_order", "cancel_order",
 ] as const satisfies readonly CommerceToolName[];
 

@@ -421,6 +421,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
   const [draft, setDraft] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
   const [highValueConfirmed, setHighValueConfirmed] = useState(false);
+  const [cancelRequest, setCancelRequest] = useState<{ id: string; totalAmount: number }[]>([]);
   const [chatError, setChatError] = useState("");
   const [view, setView] = useState<AppView>("home");
   const [accountTab, setAccountTab] = useState<AccountTab>("profile");
@@ -840,6 +841,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     setTrace([]);
     setActivity([]);
     setPreview(null);
+    setCancelRequest([]);
     setSessionId(id);
     try {
       const history = await api<{ messages: ChatMessage[] }>(`/api/chat?sessionId=${encodeURIComponent(id)}`);
@@ -852,6 +854,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
   }
 
   function startNewConversation() {
+    setCancelRequest([]);
     conversationRequest.current++;
     setSessionId("");
     browserStorage()?.removeItem("twiggy-session");
@@ -1244,6 +1247,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     setDraft("");
     setChatError("");
     setTrace([]);
+    setCancelRequest([]);
     setChatBusy(true);
     setMessages((current) => [...current, { role: "user", content: text }]);
     let assistantStarted = false;
@@ -1371,6 +1375,8 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
           void Promise.all([refreshCart(), refreshOrders()]).catch((error: unknown) => {
             setChatError(error instanceof Error ? error.message : "Could not refresh your order.");
           });
+        } else if (eventName === "cancel_request") {
+          setCancelRequest(data.orders as { id: string; totalAmount: number }[]);
         } else if (eventName === "error") {
           const message = String(data.message);
           setChatError(message);
@@ -2364,6 +2370,18 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                   </div>
                 </div>
               )}
+              {cancelRequest.map((order) => (
+                <div className="message-row assistant" key={order.id}>
+                  <span className="message-avatar">✦</span>
+                  <div className="message-bubble chat-order-preview">
+                    <strong>Cancel order #{order.id.slice(0, 8)} (₹{order.totalAmount})?</strong>
+                    <button type="button" className="secondary-button" onClick={() => {
+                      setCancelRequest([]);
+                      void cancelOrder(order.id);
+                    }}>Cancel this order</button>
+                  </div>
+                </div>
+              ))}
               {chatBusy && <div className="thinking"><span /><span /><span /> Genie is thinking</div>}
               <div ref={chatEndRef} />
             </div>

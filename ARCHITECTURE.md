@@ -96,7 +96,7 @@ In the web app the model cannot place an order: `place_order` is not among its t
 
 - **Ask without calling the model:** vague requests ("anything", "surprise me"), "make it two" with an empty cart, an ambiguous cart item, or an existing cart at the start of a new chat.
 - **Act without calling the model:** recognised follow-ups (cheaper, faster, milder, more, quantity) and broad meal requests.
-- **Model decides:** other requests go to Sarvam with typed tools, for at most six turns. The server blocks `add_to_cart` and `place_order`; adding a dish takes the diner's click on a card.
+- **Model decides:** other requests go to Sarvam with typed tools, for at most six turns. The server blocks `place_order`. `add_to_cart` works only for dishes already shown to the diner, and `cancel_order` only shows a button the diner must tap.
 
 ## Safety
 
