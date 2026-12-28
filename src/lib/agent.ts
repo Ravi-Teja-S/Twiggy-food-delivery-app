@@ -93,6 +93,7 @@ function extractDishQueryFromRequest(text: string): string | undefined {
     "avoid", "less", "oil", "oily", "onion", "onions", "garlic", "kids", "kid", "people", "person",
     "veg", "vegetarian", "vegan", "jain", "nonveg", "non", "no", "peanut", "peanuts", "dairy", "gluten",
     "eggs", "soy", "soya", "shellfish", "tree", "nuts", "nut", "rating", "rated", "stars", "eta",
+    "you", "your", "we", "us", "do", "does", "have", "would", "like", "could", "will",
   ]);
   for (const cuisine of catalogCuisineTypes) {
     if (cuisine !== "Biryani") {
