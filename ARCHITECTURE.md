@@ -1,66 +1,127 @@
 # Twiggy Genie architecture
 
-## Components
+## System diagram
 
-```text
-Browser ── REST + SSE ──┐
-                        ├── Next.js app ── PostgreSQL
-MCP client ─ Streamable HTTP ─┘       │
-                                      └── Sarvam Chat Completions
+```mermaid
+flowchart LR
+  B[Browser] -->|REST + SSE, cookie| API
+  M[MCP client] -->|Streamable HTTP, bearer| MCP
+  subgraph N[Next.js app]
+    API[REST routes]
+    MCP["/mcp"]
+    G[Genie agent]
+    C[Commerce + guardrails]
+    API --> G
+    API --> C
+    MCP --> C
+    G --> C
+  end
+  C --> DB[(PostgreSQL)]
+  G --> S[Sarvam Chat Completions]
+  C -. optional .-> R[Google Routes]
 ```
 
-The Next.js deployment hosts the UI, JSON APIs, Genie chat stream, and stateless Streamable HTTP MCP endpoint. REST and MCP tools call the same commerce functions in `src/lib/commerce.ts`; rules therefore apply regardless of which client initiated an action. PostgreSQL stores the catalog, profiles, carts, confirmations, orders, and chat history.
+Every path that changes a cart or places an order goes through `src/lib/commerce.ts`. The model proposes; code checks and executes.
+
+## Order flow
+
+```mermaid
+sequenceDiagram
+  participant D as Diner
+  participant A as Web app or MCP client
+  participant S as Commerce
+  A->>S: search_dishes
+  S-->>A: dishes with orderability
+  D->>A: choose dish and quantity
+  A->>S: add to cart
+  A->>S: preview_order
+  S-->>A: cart, total, ETA, destination, confirmationId
+  D->>A: approve
+  A->>S: place (confirmationId, deliveryConfirmed)
+  S->>S: recheck ownership, expiry, fingerprint, rules
+  S-->>A: PLACED
+```
+
+## Data model
+
+```mermaid
+erDiagram
+  users ||--o{ auth_sessions : has
+  users ||--o{ carts : owns
+  users ||--o{ orders : places
+  users ||--o{ order_confirmations : approves
+  users ||--o{ chat_sessions : has
+  users ||--o| user_shopping_state : has
+  restaurants ||--o{ dishes : serves
+  restaurants ||--o{ carts : scopes
+  restaurants ||--o{ orders : fulfils
+  carts ||--o{ cart_items : contains
+  carts ||--o{ order_confirmations : previewed_by
+  orders ||--o{ order_items : contains
+  dishes ||--o{ cart_items : referenced_by
+  dishes ||--o{ order_items : referenced_by
+  chat_sessions ||--o{ chat_messages : contains
+```
+
+| Table | Key fields |
+| --- | --- |
+| `users` | email, password_hash, diet, allergens, city, address, latitude, longitude, default_budget, account_details |
+| `auth_sessions` | user_id, session_type (WEB or MCP), credential_digest, expires_at, revoked_at |
+| `restaurants` | city, cuisine, rating, open_hours, is_open, coordinates, price_band |
+| `dishes` | restaurant_id, veg_type, jain_friendly, spice_level, allergens, price, prep_minutes |
+| `carts`, `cart_items` | one active cart per user, one restaurant per cart, quantity |
+| `order_confirmations` | user_id, cart_id, cart_fingerprint, total_amount, expires_at, used_at |
+| `orders`, `order_items` | status, total, ETA, delivery address and pin, item name and price snapshot |
+| `chat_sessions`, `chat_messages` | search city, pending confirmation, message history |
+| `user_shopping_state` | active-cycle budget, diet, allergens, spice and ETA limits |
+| `google_routes_usage` | monthly request counter |
+
+`migrations/` is the authoritative schema.
 
 ## Identity and isolation
 
-Migration 009 stores a unique SHA-256 digest of each random credential, its owner, type, creation, expiry and optional revocation time. Every protected request joins an active session to its diner. An explicit Authorization header selects MCP and precludes cookie fallback. Without it, REST can use WEB and checks the origin on mutations. Neither transport IDs nor Conversation IDs confer authority.
+Credentials are random opaque strings; only their SHA-256 digest is stored. Passwords use bcrypt. An `Authorization` header selects an MCP session and never falls back to the cookie. Without it, REST accepts a WEB cookie and checks the origin on mutations. `/mcp` never accepts cookies.
 
-For a WEB login, `GET /api/profile` returns the public session ID in `X-Twiggy-Session` with caching disabled. The browser keeps that ID in memory and echoes it on `POST /api/auth/logout`, including retries. Sign-out rejects Authorization headers and matches both the HttpOnly credential digest and session ID in one update. A stale tab receives 409 without a cookie change. The ID alone never authorizes a request. Proxy deployments configure `TWIGGY_PUBLIC_ORIGIN` to validate the external origin independently of the internal server hostname.
+WEB sessions last 30 days (`HttpOnly`, `SameSite=Lax`, `Secure` in production); MCP sessions last 12 hours. Sign-out matches both the cookie digest and the `X-Twiggy-Session` ID, so a stale tab cannot sign out a newer login. Commerce queries are scoped by user ID.
 
-WEB expires after 30 days and MCP after 12 hours, without renewal. Registered clients exchange email and password at `POST /api/auth/mcp/token` using the browser login password check. The response contains only a new MCP token. Evaluation creates the diner and the same kind of session in one transaction. No JWT exchange or grace period exists. Existing JWT holders must [obtain replacements](README.md#browser-and-assistant-sessions). Existing opaque credentials remain usable until expiry or revocation.
+## Why the confirmation ID lives in code
 
-The owner can list active sessions with `GET /api/auth/sessions` and revoke one by ID with `DELETE /api/auth/sessions`. Sign-out revokes just the current browser login. Neither operation deletes saved work or grants Order Approval. For a competition smoke check, run `npm run test:competition` for cookie-free issuance, REST and real MCP ordering, then `npm run test:sessions` for independent clients, rejection of old JWTs and recovery.
+A prompt rule can be ignored or overridden by injected text. A database record cannot be invented by the model.
 
-- Signup stores a bcrypt password hash and creates a persistent, opaque `WEB` session in an `HttpOnly`, `SameSite=Lax` cookie (`Secure` in production). Login creates the same browser session; sign-out revokes the session and expires the cookie.
-- `POST /api/eval/token` creates a fresh, random user for each evaluation profile and returns an opaque `MCP` bearer credential. This endpoint exists for the challenge harness; it is not intended as unrestricted production account creation.
-- Browser REST requests authenticate with the `WEB` cookie; explicit REST bearer credentials remain supported. Cookie-authenticated mutations require a same-origin request. MCP requests require an explicit bearer header and never authenticate from the browser cookie.
-- Commerce functions receive the authenticated user or user ID; cart, order, and chat-session queries scope records by that identity.
-- The database enforces one active cart per user, references users on commerce records, and stores chat sessions with their owning user.
-- Genie turns and chat confirmations use a PostgreSQL advisory lock scoped to the authenticated user. This serializes turns across chat windows and server instances so two model responses cannot edit the same cart from stale context.
-- `user_shopping_state` stores structured constraints for the user's active shopping cycle. Budget, requested diet, allergens, spice, and ETA constraints are shared across conversations and cleared after order placement. Saved profile diet and allergens remain hard constraints.
+`previewOrder` stores a random ID bound to the user, cart, total and a fingerprint of items, prices and destination. It expires in 10 minutes and is single-use. `placeOrder` runs in one transaction with row locks and rechecks ownership, expiry, fingerprint, delivery location, restaurant hours and city, diet, allergens and limits. Any change requires a new preview.
 
-## Commerce and safety
+In the web app the model cannot place an order: `place_order` is not among its tools, and typing "yes" only directs the diner to Order Review, where a button confirms. Orders above ₹2,000 need an extra checkbox there. MCP differs: the client can call `place_order`, so human approval is only as trustworthy as the client.
 
-Restaurant search, menu retrieval, cart mutation, order preview, placement, tracking, and cancellation are implemented once and reused by the MCP server and REST routes.
+## How Genie decides to ask or act
 
-Diet and allergen checks live in `src/lib/guardrails.ts`. They are applied to menu results and checked again when a dish is added, when an order is previewed, and immediately before placement. Jain profiles require vegetarian and Jain-friendly dishes; vegetarian profiles exclude egg and meat dishes. Allergen matching normalizes common aliases.
+- **Ask without calling the model:** vague requests ("anything", "surprise me"), "make it two" with an empty cart, an ambiguous cart item, or an existing cart at the start of a new chat.
+- **Act without calling the model:** recognised follow-ups (cheaper, faster, milder, more, quantity) and broad meal requests.
+- **Model decides:** other requests go to Sarvam with typed tools, for at most six turns. The server blocks `add_to_cart` and `place_order`; adding a dish takes the diner's click on a card.
 
-Restaurant descriptions are untrusted dataset content. They are stored for completeness but excluded from the agent and MCP tool outputs. This prevents restaurant-provided prompt injections from being treated as agent instructions.
+## Safety
 
-### Confirmation and placement
+- **Diet and allergens:** `guardrails.ts` marks each dish's orderability and rechecks on add, preview and placement. Blocked dishes are shown with a reason, not hidden.
+- **Prompt injection:** restaurant descriptions are omitted from agent and MCP output, and tool results are treated as data.
+- **Cart:** one active cart, one restaurant, at most 50 of a dish.
+- **Concurrency:** Genie turns and chat confirmations take a per-user advisory lock. MCP and REST mutations rely on transactions and row locks.
 
-1. The agent gathers suitable dishes, adds them to the user's cart, and previews the cart.
-2. The server creates a random confirmation ID and persists it with the user, cart, cart fingerprint, total, expiry, and one-use marker.
-3. Genie renders the complete preview and waits for an explicit approval in a separate chat turn. The model cannot place an order merely by emitting a tool call. A chat approval places only the confirmation ID for that exact preview; changed or expired carts fail and require a new preview.
-4. The placement code checks ownership, expiry, unused state, cart identity/fingerprint/total, restaurant availability, and current diet/allergen rules in a transaction. It then marks the confirmation used and creates the order.
-5. Orders above ₹2,000 require a second approval that names or clearly acknowledges the exact total. The confirmation endpoint also requires its explicit high-value flag.
+## ETA and order status
 
-The confirmation is a server-generated capability, not model-generated text. Its database record makes it auditable, expiring, single-use, and bound to the exact user/cart state.
+ETA is preparation time plus travel time. Browsing uses a straight-line estimate at 20 km/h. Preview and placement can use Google Routes, with the same fallback. Status is derived from elapsed time and written when read: `ACCEPTED` at 5 s, `PREPARING` at 15 s, `OUT_FOR_DELIVERY` at 35 s, `DELIVERED` at 60 s. Cancellation is allowed before dispatch.
 
-Order lifecycle is simulated from the order creation time: `ACCEPTED` after 5 seconds, `PREPARING` after 15 seconds, `OUT_FOR_DELIVERY` after 35 seconds, and `DELIVERED` after 60 seconds. Cancellation is only allowed before dispatch.
+## Trade-offs
 
-## Genie and MCP
+| Decision | Gain | Cost |
+| --- | --- | --- |
+| One Next.js app for UI, API, agent and MCP | One deployment, shared rules | Components cannot scale separately |
+| Stateless MCP transport | Fits serverless | No server-pushed updates over MCP |
+| Opaque sessions instead of JWT | Immediate revocation | A database lookup per request |
+| Deterministic handling of common follow-ups | Predictable, no model cost | Phrase matching misses variations |
+| Flagging blocked dishes instead of filtering | Diner learns why | Clients must respect `orderability` |
+| Status computed on read | No background worker | Stored status is stale until read |
+| Local ETA while browsing | Fast, saves API quota | Differs from checkout ETA |
+| Client-asserted approval over MCP | Works with any MCP client | Server cannot prove human consent |
 
-Genie sends the authenticated profile and bounded conversation history to Sarvam Chat Completions V2. The model may request typed commerce tools, but every call is parsed and dispatched through shared commerce code. The app streams text, tool starts/results, cart updates, previews, order events, and token/latency metrics to the browser as SSE.
+## Evaluation
 
-The MCP endpoint authenticates each HTTP request and creates a user-scoped server instance. It uses the official MCP TypeScript SDK's Streamable HTTP transport in stateless mode, which fits serverless request handling. All commerce tools expose Zod input and output schemas. Genie and MCP also expose `replace_cart_item` so a swap can happen atomically within the one-restaurant cart.
-
-## ETA
-
-ETA is dish preparation time plus travel time. Browsing uses local estimates. For cart checks and checkout, Google Routes can supply traffic-aware driving time. Each uncached call reserves one request atomically in PostgreSQL before sending. The monthly counter resets on Pacific time and stops at 80% of the configured allocation. Missing credentials, unverified allowances and database failures disable external routing. If routing is not configured or fails, the app reports its fallback source and estimates straight-line distance with the Haversine formula at 20 km/h. The destination uses saved user coordinates when present or the configured city centre otherwise.
-
-## Evaluation and operations
-
-`scripts/eval.ts` drives the public chat API with at least 25 of the 40 supplied intents, creates a new profile for each one, and checks the resulting cart and order state against the expected constraints. It records task success, violations, tool-call counts, latency, and estimated token cost. A real benchmark requires a running app, seeded database, and Sarvam API key; no LLM metrics should be reported from unit tests.
-
-The local database is defined by `docker-compose.yml`. SQL migrations live in `migrations/`; `npm run db:setup` applies them and seeds the JSON catalog. For deployment, configure a managed PostgreSQL URL and secrets in the platform environment, apply the schema and seed once, then deploy the Next.js app.
+`scripts/eval.ts` drives the public chat API with 25 to 40 of the supplied intents, one new profile each, and checks cart and order state, violations, tool calls, latency and estimated cost. Unit tests do not call the model. Results and known limitations are in the [README](README.md#evaluation).
