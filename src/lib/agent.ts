@@ -746,15 +746,6 @@ async function runGenieTurnUnlocked(
     return;
   }
 
-  if (session.pending_confirmation_id) {
-    await query(
-      `UPDATE chat_sessions
-       SET pending_confirmation_id = NULL, pending_high_value_amount = NULL, updated_at = now()
-       WHERE id = $1 AND user_id = $2`,
-      [sessionId, user.id],
-    );
-  }
-
   const previousMessages = await loadMessages(sessionId);
   let cartBefore = await viewCart(user.id);
   await saveMessage(sessionId, { role: "user", content: input.text });
@@ -1010,6 +1001,13 @@ async function runGenieTurnUnlocked(
     emit({ type: "text", text });
   };
   const buildRecommendationReply = (modelContent?: string | null, truncated = false) => {
+    // A question about an open preview is not a failed dish search.
+    if (session.pending_confirmation_id && !menuSearchCompleted && !isFoodDiscoveryRequest(input.text)) {
+      return {
+        text: modelContent?.trim() || "Your preview is still open. What would you like to change?",
+        suggestions: undefined,
+      };
+    }
     const recommendationBudget = requestedBudget ?? budgetFromText;
     const hasDishQuery = Boolean(requestedDishQuery);
     const exactMatches = [...recommendations.values()].filter((dish) => dish.exactMatch === true);

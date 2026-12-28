@@ -159,14 +159,14 @@ function isPreviewExpired(preview: Preview): boolean {
 }
 
 function approvalMessage(text: string): boolean {
-  return /^(?:yes|y|yeah|yep|confirm|confirm order|place it|go ahead|proceed|do it|haan|ha)[.!]*$/i.test(
+  return /^(?:yes|y|yeah|yep|confirm|confirm order|place it|go ahead|proceed|do it|haan|ha|check ?out)[.!]*$/i.test(
     text.trim(),
   );
 }
 
 function previewDeclineMessage(text: string): boolean {
   const normalized = text.trim().toLowerCase().replace(/[.!?]+$/g, "").replace(/\s+/g, " ");
-  return /^(?:no|no thanks|no, thanks|cancel(?: it| this| the order)?|remove (?:it|this)|i don't want (?:it|this)|i do not want (?:it|this)|never mind|nevermind)$/i.test(normalized);
+  return /^(?:no|no thanks|no, thanks|cancel(?: it| this| the order| the preview)?|remove (?:it|this)|i don't want (?:it|this)|i do not want (?:it|this)|never mind|nevermind)$/i.test(normalized);
 }
 
 function activityTitle(name: string): string {
@@ -588,6 +588,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     const result = await api<{ cart: Cart }>("/api/cart");
     if (requestId !== cartRequestRef.current) return;
     setCart(result.cart);
+    return result.cart;
   }, [api]);
 
   const ordersRequestRef = useRef(0);
@@ -1227,14 +1228,30 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     event.preventDefault();
     const text = draft.trim();
     if (!text || chatBusy) return;
-    if (preview && previewDeclineMessage(text)) {
+    // A bare yes or no answers Genie's question first, if it just asked one.
+    const lastReply = [...messages].reverse().find((message) => message.role === "assistant")?.content.trim();
+    const answersQuestion = Boolean(lastReply?.endsWith("?")) && /^(?:yes|y|yeah|yep|no|haan|ha)[.!]*$/i.test(text);
+    if (preview && /^(?:(?:proceed|go|take me) to|open|show) (?:the |my )?cart[.!]*$/i.test(text)) {
+      setDraft("");
+      setCartOpen(true);
+      return;
+    }
+    if (preview && /^(?:how long(?: will (?:it|this|my order) take)?|how much(?: is (?:it|this|the total))?|what(?:'s| is) the (?:total|eta))\??$/i.test(text)) {
+      setDraft("");
+      setMessages((current) => [...current, { role: "user", content: text }, {
+        role: "assistant",
+        content: `About ${preview.etaMinutes} min, total ₹${preview.totalAmount}. Your preview is still open.`,
+      }]);
+      return;
+    }
+    if (preview && !answersQuestion && previewDeclineMessage(text)) {
       setDraft("");
       setChatError("");
       setMessages((current) => [...current, { role: "user", content: text }]);
       void cancelOrderPreview();
       return;
     }
-    if (preview && approvalMessage(text)) {
+    if (preview && !answersQuestion && approvalMessage(text)) {
       setDraft("");
       setChatError("");
       setView("review");
@@ -1253,6 +1270,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     let assistantStarted = false;
     let assistantCompleted = false;
     let streamDone = false;
+    let shownPreview = preview;
     const replaceIncompleteReply = () => {
       if (!assistantStarted || assistantCompleted) return;
       setMessages((current) => {
@@ -1360,7 +1378,8 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
         } else if (eventName === "cart") {
           setCart(data.cart as Cart);
         } else if (eventName === "preview") {
-          setPreview(data.preview as Preview);
+          shownPreview = data.preview as Preview;
+          setPreview(shownPreview);
           setPreviewSource("chat");
           setHighValueConfirmed(false);
           addActivity("Order preview ready for your review", "done");
@@ -1414,7 +1433,17 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
             : item,
         ),
       );
-      void Promise.all([refreshCart(), refreshOrders()]).catch((error: unknown) => {
+      void Promise.all([refreshCart(), refreshOrders()]).then(async ([latest]) => {
+        // Replace a preview that no longer matches the cart.
+        const lines = (items: CartItem[]) => items.map((item) => `${item.id}:${item.quantity}`).sort().join();
+        if (!latest || !shownPreview || lines(shownPreview.items) === lines(latest.items)) return;
+        setPreview(null);
+        if (!latest.items.length) return;
+        const next = await api<Preview>("/api/orders/preview", { method: "POST", body: "{}" });
+        setPreview(next);
+        setPreviewSource("cart");
+        setHighValueConfirmed(false);
+      }).catch((error: unknown) => {
         setChatError(error instanceof Error ? error.message : "Could not refresh the cart or orders.");
       });
     }

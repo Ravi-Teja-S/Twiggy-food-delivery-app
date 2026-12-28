@@ -63,6 +63,24 @@ it("adds the shown dish picked by position", async () => {
   expect(mocks.add).toHaveBeenCalledWith(expect.anything(), "D2", 2, undefined);
 });
 
+it("keeps an open preview when the diner asks a question", async () => {
+  vi.stubEnv("SARVAM_API_KEY", "test-only");
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(
+    "data: " + JSON.stringify({ choices: [{ delta: { content: "Yes, it has no onion listed." } }] }) + String.fromCharCode(10, 10),
+  )));
+  mocks.query.mockClear();
+  mocks.query.mockImplementation((sql: string) => ({
+    rows: sql.includes("FROM chat_sessions") ? [{ id: "s", pending_confirmation_id: "p" }] : [],
+  }));
+  try {
+    expect(await reply("is it without onion?")).toBe("Yes, it has no onion listed.");
+    expect(mocks.query.mock.calls.some(([sql]) => sql.includes("pending_confirmation_id = NULL"))).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
 it("offers a cancel button only for orders that can still be cancelled", async () => {
   mocks.orders.mockResolvedValue([
     { id: "a", status: "PLACED", totalAmount: 100 },
