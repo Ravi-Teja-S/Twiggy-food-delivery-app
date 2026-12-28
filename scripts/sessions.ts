@@ -3,6 +3,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { proposeCartEdit } from "../src/lib/cart-edits.js";
 import { credentialDigest } from "../src/lib/auth.js";
 import { requestEvalToken } from "./eval-http.js";
 import { chromium } from "playwright-core";
@@ -391,6 +392,34 @@ await withCompetitionService(async (baseURL, db) => {
     assert.equal((await place(fresh)).status(), 409);
     assert.equal((await (await survivingBrowser.request.get("/api/orders")).json()).orders.length, 1);
     console.log("Passed cookie checkout and single-use Order Approval");
+
+    const edits = await browser.newContext({ baseURL });
+    assert.equal((await edits.request.post("/api/auth/signup", {
+      headers, data: { ...credentials, email: "edits@example.com", diet: "veg", city: "Pune", address: "Test street" },
+    })).status(), 201);
+    const { user: editor } = await (await edits.request.get("/api/profile")).json();
+    const added = await edits.request.post("/api/cart", { headers, data: { dishId: "rice" } });
+    assert.equal(added.status(), 200);
+    const { cart: savedCart } = await added.json();
+    const editThread = randomUUID();
+    await db.query("INSERT INTO chat_sessions (id, user_id) VALUES ($1, $2)", [editThread, editor.id]);
+    const proposal = proposeCartEdit({ name: "update_cart_quantity", args: {
+      dishId: "rice", expectedQuantity: 1, quantity: 2, operation: "SET",
+    } }, savedCart);
+    const editPage = await edits.newPage();
+    for (const choice of ["Keep my cart", "Apply change"]) {
+      await db.query("INSERT INTO chat_messages (session_id, message) VALUES ($1, $2)", [
+        editThread, JSON.stringify({ role: "assistant", content: proposal.text, cartEdit: proposal.edit }),
+      ]);
+      await editPage.goto("/");
+      await editPage.getByRole("button", { name: "Open Genie chat" }).click();
+      await editPage.getByRole("button", { name: choice, exact: true }).click();
+      await editPage.getByText(choice === "Apply change" ? /Your cart now has 2/ : /Your cart is unchanged/).waitFor();
+      const actual = (await (await edits.request.get("/api/cart")).json()).cart;
+      assert.equal(actual.items[0].quantity, choice === "Apply change" ? 2 : 1);
+    }
+    await edits.close();
+    console.log("Passed Genie cart edit buttons and restored proposal state");
   } finally {
     await browser.close();
   }

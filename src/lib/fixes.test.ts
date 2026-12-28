@@ -28,7 +28,7 @@ it("removes the requested dish and refreshes the Genie cart without a model call
   const cart = { items: [rice], totalAmount: 100 };
   mocks.update.mockResolvedValue(cart);
   expect(await reply("Please remove the dosa from my cart")).toContain("Removed 2 × Masala Dosa");
-  expect(mocks.update).toHaveBeenCalledWith(expect.objectContaining({ id: "u" }), "D1", 0);
+  expect(mocks.update).toHaveBeenCalledWith(expect.objectContaining({ id: "u" }), "D1", 0, expect.objectContaining({ snapshot: expect.any(String) }));
   expect(seen).toContainEqual({ type: "cart", cart });
   expect(sarvamTools.map(t => t.function.name)).toContain("remove_cart_item");
 });
@@ -81,22 +81,15 @@ it("adds the shown dish picked by position", async () => {
   expect(mocks.add).toHaveBeenCalledWith(expect.anything(), "D2", 2, undefined);
 });
 
-it("keeps an open preview when the diner asks a question", async () => {
-  vi.stubEnv("SARVAM_API_KEY", "test-only");
-  vi.stubGlobal("fetch", vi.fn(async () => new Response(
-    "data: " + JSON.stringify({ choices: [{ delta: { content: "Yes, it has no onion listed." } }] }) + String.fromCharCode(10, 10),
-  )));
+it("keeps an open preview and avoids inventing ingredients when the diner asks a question", async () => {
   mocks.query.mockClear();
+  mocks.cart.mockResolvedValue({ items: [{ id: "D1", name: "Dosa", spiceLevel: 2, allergens: [],
+    price: 100, quantity: 1, prepMinutes: 5, vegType: "veg" }], totalAmount: 100 });
   mocks.query.mockImplementation((sql: string) => ({
     rows: sql.includes("FROM chat_sessions") ? [{ id: "s", pending_confirmation_id: "p" }] : [],
   }));
-  try {
-    expect(await reply("is it without onion?")).toBe("Yes, it has no onion listed.");
-    expect(mocks.query.mock.calls.some(([sql]) => sql.includes("pending_confirmation_id = NULL"))).toBe(false);
-  } finally {
-    vi.unstubAllGlobals();
-    vi.unstubAllEnvs();
-  }
+  expect(await reply("is it without onion?")).toContain("doesn't verify all ingredients");
+  expect(mocks.query.mock.calls.some(([sql]) => sql.includes("pending_confirmation_id = NULL"))).toBe(false);
 });
 
 it("answers a spice question from the cart without saving a preference", async () => {

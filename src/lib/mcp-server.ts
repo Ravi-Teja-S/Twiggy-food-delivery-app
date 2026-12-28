@@ -7,14 +7,12 @@ import {
   placeOrder,
   previewOrder,
   replaceCartItem,
-  updateCartItemQuantity,
   searchDishes,
   searchRestaurants,
   trackOrder,
-  viewCart,
 } from "@/lib/commerce";
 import { searchContextSchema } from "./dish-search";
-import { toolDescriptions, toolInputSchemas } from "@/lib/tool-specs";
+import { executeCartTool, toolDescriptions, toolInputSchemas } from "@/lib/tool-specs";
 import type { AuthenticatedUser } from "@/lib/types";
 
 const dishSchema = z.object({
@@ -204,41 +202,29 @@ export function createTwiggyMcpServer(user: AuthenticatedUser): McpServer {
     },
   );
 
-  server.registerTool(
-    "remove_cart_item",
-    {
-      title: "Remove cart item",
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-      description: toolDescriptions.remove_cart_item,
-      inputSchema: toolInputSchemas.remove_cart_item,
-      outputSchema: z.object({ cart: cartSchema }),
-    },
-    async ({ dishId }) => {
-      try {
-        return success({ cart: await updateCartItemQuantity(user, dishId, 0) });
-      } catch (error) {
-        return failure(error);
-      }
-    },
-  );
-
-  server.registerTool(
-    "view_cart",
-    {
-      title: "View cart",
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-      description: toolDescriptions.view_cart,
-      inputSchema: toolInputSchemas.view_cart,
-      outputSchema: z.object({ cart: cartSchema }),
-    },
-    async () => {
-      try {
-        return success({ cart: await viewCart(user.id) });
-      } catch (error) {
-        return failure(error);
-      }
-    },
-  );
+  for (const [name, title] of [
+    ["remove_cart_item", "Remove cart item"],
+    ["update_cart_quantity", "Update cart quantity"],
+    ["view_cart", "View cart"],
+  ] as const) {
+    server.registerTool(
+      name,
+      {
+        title,
+        annotations: { readOnlyHint: name === "view_cart", destructiveHint: name !== "view_cart", idempotentHint: true, openWorldHint: false },
+        description: toolDescriptions[name],
+        inputSchema: toolInputSchemas[name],
+        outputSchema: z.object({ cart: cartSchema }),
+      },
+      async (args: unknown) => {
+        try {
+          return success(await executeCartTool(name, args, user));
+        } catch (error) {
+          return failure(error);
+        }
+      },
+    );
+  }
 
   server.registerTool(
     "preview_order",

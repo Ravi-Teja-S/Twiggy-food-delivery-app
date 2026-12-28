@@ -1,12 +1,30 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { evaluationRest, postEvalProfile, requestEvalToken } from "./eval-http.js";
 import { withCompetitionService } from "./competition-service.js";
 
 const profile = { diet: "veg", city: "Pune", allergens: ["milk"], budget: 750 };
-const tools = ["search_dishes", "search_restaurants", "get_menu", "add_to_cart", "replace_cart_item", "remove_cart_item",
+const tools = ["search_dishes", "search_restaurants", "get_menu", "add_to_cart", "replace_cart_item", "remove_cart_item", "update_cart_quantity",
   "view_cart", "preview_order", "place_order", "track_order", "cancel_order"];
+
+// Script just the model's next proposal. Chat, MCP, authentication and PostgreSQL are real.
+let proposal: { name: string; arguments: string } | undefined;
+const model = createServer((request, response) => {
+  request.resume();
+  if (!proposal) return response.writeHead(400).end();
+  const delta = { tool_calls: [{ index: 0, id: "test-call", function: proposal }] };
+  proposal = undefined;
+  response.writeHead(200, { "Content-Type": "text/event-stream" });
+  response.end("data: " + JSON.stringify({ choices: [{ delta }] }) + "\n\n");
+});
+await new Promise<void>(resolve => model.listen(0, "127.0.0.1", resolve));
+const address = model.address();
+assert.ok(address && typeof address === "object");
+process.env.SARVAM_API_KEY = "offline-test";
+process.env.SARVAM_API_BASE_URL = "http://127.0.0.1:" + address.port;
 
 await withCompetitionService(async (baseUrl, db) => {
   for (const invalid of [{ diet: "invalid" }, { allergens: "milk" }, { city: " " }, { budget: -1 }]) {
@@ -99,6 +117,61 @@ await withCompetitionService(async (baseUrl, db) => {
     const removal = await diner("nonveg");
     await removal.call("add_to_cart", { dishId: "rice", quantity: 2 });
     await removal.call("add_to_cart", { dishId: "chicken" });
+    const change = { dishId: "rice", expectedQuantity: 2, operation: "MULTIPLY", quantity: 2 };
+    const initial = await removal.call("preview_order");
+    await db.query("UPDATE restaurants SET is_open = false WHERE id = 'test'");
+    await removal.call("update_cart_quantity", change, /closed/);
+    await db.query("UPDATE restaurants SET is_open = true WHERE id = 'test'");
+    await db.query("UPDATE dishes SET allergens = '{dairy}' WHERE id = 'rice'");
+    await removal.call("update_cart_quantity", change, /allergen/);
+    await db.query("UPDATE dishes SET allergens = '{}' WHERE id = 'rice'");
+    await removal.call("update_cart_quantity", { ...change, quantity: 4, budgetLimit: 5000 }, /budget/);
+    await a.call("update_cart_quantity", change, /no active cart|not in the active cart/i);
+    await removal.call("update_cart_quantity", { ...change, budgetLimit: 499 }, /budget/);
+    await removal.call("update_cart_quantity", { ...change, quantity: 26 }, /between|from 1 to 50/);
+    await removal.call("update_cart_quantity", { ...change, operation: "DECREASE" }, /remove/);
+    assert.equal((await removal.rest("cart")).cart.totalAmount, 300);
+    const untouched = await db.query("SELECT used_at FROM order_confirmations WHERE id = $1", [initial.confirmationId]);
+    assert.equal(untouched.rows[0].used_at, null);
+    const concurrent = await Promise.allSettled([1, 2].map(() => removal.call("update_cart_quantity", change)));
+    assert.equal(concurrent.filter(r => r.status === "fulfilled").length, 1);
+    await removal.call("update_cart_quantity", change, /changed/);
+    const facts = (await removal.call("view_cart")).cart;
+    assert.deepEqual(facts, (await removal.rest("cart")).cart);
+    assert.equal((await removal.rest("cart")).cart.totalAmount, 500);
+    await removal.call("update_cart_quantity", { ...change, expectedQuantity: 4, operation: "DECREASE" });
+    await removal.rejectApproval(approved(initial.confirmationId), /invalid/);
+    const sessionId = randomUUID();
+    await db.query("INSERT INTO chat_sessions (id, user_id) VALUES ($1, $2)", [sessionId, removal.id]);
+    async function chat(text: string, name?: string, args = {}) {
+      if (name) proposal = { name, arguments: JSON.stringify(args) };
+      const result = await fetch(baseUrl + "/api/chat", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + removal.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId, text }),
+      });
+      assert.equal(result.status, 200);
+      const stream = await result.text();
+      assert.doesNotMatch(stream, /event: error/);
+      assert.match(stream, /event: done/);
+      assert.equal(proposal, undefined);
+      return stream;
+    }
+    assert.match(await chat("Tell me the spice levels", "view_cart"), /spice level 1/);
+    const proposed = await chat("Double my rice", "update_cart_quantity", change);
+    assert.match(proposed, /apply change/);
+    assert.match(proposed, /"cartEditPending":true/);
+    assert.equal((await removal.rest("cart")).cart.totalAmount, 300);
+    await removal.call("update_cart_quantity", { ...change, operation: "SET", quantity: 3 });
+    assert.match(await chat("apply change"), /cart changed/);
+    const decrease = { ...change, expectedQuantity: 3, operation: "DECREASE", quantity: 1 };
+    assert.match(await chat("One less rice", "update_cart_quantity", decrease), /apply change/);
+    assert.match(await chat("apply change"), /Total ₹300/);
+    assert.match(await chat("Skip chicken", "remove_cart_item", { dishId: "chicken" }), /apply change/);
+    assert.match(await chat("apply change"), /Total ₹200/);
+    assert.deepEqual((await removal.call("view_cart")).cart, (await removal.rest("cart")).cart);
+    await removal.call("add_to_cart", { dishId: "chicken" });
+    console.log("Passed shared Genie and MCP cart questions, edits and stale proposal checks");
     const prior = await removal.call("preview_order");
     await a.call("remove_cart_item", { dishId: "rice" }, /no active cart|not in the active cart/i);
     const remaining = await removal.call("remove_cart_item", { dishId: "rice" });
@@ -173,7 +246,7 @@ await withCompetitionService(async (baseUrl, db) => {
   } finally {
     await Promise.all(clients.map(client => client.close()));
   }
-}).then(() => process.exit(0), error => {
+}).finally(() => model.close()).then(() => process.exit(0), error => {
   console.error(error);
   process.exit(1);
 });

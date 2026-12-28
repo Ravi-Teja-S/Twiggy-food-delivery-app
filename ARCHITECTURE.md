@@ -98,6 +98,12 @@ In the web app the model cannot place an order: `place_order` is not among its t
 - **Act without calling the model:** recognised follow-ups (cheaper, faster, milder, more, quantity) and broad meal requests.
 - **Model decides:** other requests go to Sarvam with typed tools, for at most six turns. The server blocks `place_order`. `add_to_cart` works only for dishes already shown to the diner, and `cancel_order` only shows a button the diner must tap.
 
+### Cart-aware routing
+
+For unresolved cart requests, `agent.ts` supplies Sarvam with the current cart snapshot, recent visible suggestions, active Shopping Constraints, and relevant Conversation history. `view_cart` is the source of truth for factual answers: questions about spice, price, preparation time, diet, or listed allergens do not write preferences or mutate the cart. Missing ingredient information is reported as unknown rather than inferred.
+
+Clear quantity and whole-item removal commands remain deterministic. A model-proposed edit is bound to the Conversation and observed cart snapshot, shown with its projected total, expires after two minutes, and requires an explicit cart decision. `commerce.ts` rechecks ownership, quantity limits, budget, diet, allergens, availability, and Delivery Serviceability under lock; a successful edit invalidates earlier order previews. Checkout approval remains an independent, single-use action.
+
 ## Safety
 
 - **Diet and allergens:** `guardrails.ts` marks each dish's orderability and rechecks on add, preview and placement. Blocked dishes are shown with a reason, not hidden.

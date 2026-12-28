@@ -1,3 +1,4 @@
+import { cartSnapshot } from "./cart-edits";
 import { applyShoppingConstraints, readShoppingConstraints } from "./shopping-constraints";
 import { restaurantHours } from "./restaurant-hours";
 import { catalogCuisineTypes, searchContextSchema, type DishDiscoveryInput } from "./dish-search";
@@ -625,31 +626,46 @@ export async function updateCartItemQuantity(
   user: AuthenticatedUser,
   dishId: string,
   quantity: number,
+  options: { expectedQuantity?: number; snapshot?: string; budgetLimit?: number | undefined } = {},
 ): Promise<Cart> {
   if (!Number.isInteger(quantity) || quantity < 0 || quantity > 50) {
     throw new HttpError(400, "Quantity must be between 0 and 50.");
   }
-  const stateResult = await query<{ constraints: unknown }>(
-    "SELECT constraints FROM user_shopping_state WHERE user_id = $1",
-    [user.id],
-  );
-  const state = readShoppingConstraints(stateResult.rows[0]?.constraints);
-
   return inTransaction(async (client) => {
-    // Lock confirmations before the cart, as in checkout. Errors roll back both changes.
-    if (quantity === 0) await invalidatePreviews(client, user.id);
-    const cartResult = await client.query<{ id: string }>(
-      "SELECT id FROM carts WHERE user_id = $1 AND status = 'ACTIVE' FOR UPDATE",
+    const stateResult = await client.query<{ constraints: unknown }>(
+      "SELECT constraints FROM user_shopping_state WHERE user_id = $1 FOR UPDATE",
       [user.id],
     );
-    const cart = cartResult.rows[0];
-    if (!cart) throw new HttpError(404, "There is no active cart.");
-
-    const itemResult = await client.query<{ dish_id: string; quantity: number }>(
-      "SELECT dish_id, quantity FROM cart_items WHERE cart_id = $1 AND dish_id = $2 FOR UPDATE",
-      [cart.id, dishId],
-    );
-    if (!itemResult.rows[0]) throw new HttpError(404, "That dish is not in the active cart.");
+    const state = readShoppingConstraints(stateResult.rows[0]?.constraints);
+    // Match checkout lock order. A rejected edit rolls back invalidation too.
+    await invalidatePreviews(client, user.id);
+    const cart = await readCartRows(client, user.id);
+    if (!cart.id) throw new HttpError(404, "There is no active cart.");
+    const item = cart.items.find(i => i.id === dishId);
+    if (!item) throw new HttpError(404, "That dish is not in the active cart.");
+    if ((options.expectedQuantity !== undefined && options.expectedQuantity !== item.quantity) ||
+        (options.snapshot !== undefined && options.snapshot !== cartSnapshot(cart))) {
+      throw new HttpError(409, "Your cart changed. Review the current cart before editing it.");
+    }
+    // Shared assistant edits require an observed count. The existing REST cart
+    // editor can still edit saved dishes while a restaurant is closed.
+    if (quantity > item.quantity && options.expectedQuantity !== undefined) {
+      const effectiveUser = applyShoppingConstraints(user, state);
+      assertDishAllowed(item, effectiveUser);
+      const restaurant = await findRestaurantById(item.restaurantId, client);
+      if (!restaurant || !restaurantIsOpen(restaurant)) throw new HttpError(409, "This restaurant is closed.");
+      if (!sameCity(restaurant.city, effectiveUser.city)) throw new HttpError(409, "Return to your Delivery City before increasing quantities.");
+      if (state.spicy !== undefined && (state.spicy ? item.spiceLevel < 3 : item.spiceLevel > 2)) {
+        throw new HttpError(409, "This dish does not match your spice preference.");
+      }
+    }
+    if (quantity > item.quantity) {
+      const limit = state.budgetLimit ?? (options.expectedQuantity === undefined ? undefined : user.budget);
+      const cap = stricterBudget(options.budgetLimit, limit);
+      if (cap !== undefined && cart.totalAmount + (quantity - item.quantity) * item.price > cap) {
+        throw new HttpError(409, `The cart exceeds your requested budget of ₹${cap}.`);
+      }
+    }
 
     if (quantity === 0) {
       await client.query("DELETE FROM cart_items WHERE cart_id = $1 AND dish_id = $2", [cart.id, dishId]);
@@ -666,10 +682,6 @@ export async function updateCartItemQuantity(
     }
 
     const updatedCart = await readCartRows(client, user.id);
-    if (quantity > itemResult.rows[0].quantity &&
-      state.budgetLimit !== undefined && updatedCart.totalAmount > state.budgetLimit) {
-      throw new HttpError(409, `The cart exceeds your requested budget of ₹${state.budgetLimit}.`);
-    }
     await client.query("UPDATE carts SET updated_at = now() WHERE id = $1", [cart.id]);
     return updatedCart;
   });

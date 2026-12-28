@@ -123,6 +123,7 @@ type ChatMessage = {
   role: "user" | "assistant";
   content: string;
   suggestions?: ChatDishSuggestion[];
+  cartEditPending?: boolean;
   quantityPrompt?: ChatDishSuggestion;
   quantitySelected?: number;
   cartSwitchPrompt?: { dish: ChatDishSuggestion; quantity: number; currentRestaurantId: string } | null;
@@ -175,6 +176,8 @@ function activityTitle(name: string): string {
     get_menu: "Checking a restaurant menu",
     add_to_cart: "Adding dishes to your cart",
     view_cart: "Syncing your live cart",
+    update_cart_quantity: "Updating dish quantity",
+    remove_cart_item: "Removing a dish from your cart",
     preview_order: "Preparing your order review",
     place_order: "Placing your confirmed order",
     track_order: "Checking order progress",
@@ -1224,13 +1227,13 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
     }
   }
 
-  async function sendMessage(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const text = draft.trim();
+  async function sendMessage(input = draft) {
+    const text = input.trim();
     if (!text || chatBusy) return;
     // A bare yes or no answers Genie's question first, if it just asked one.
     const lastReply = [...messages].reverse().find((message) => message.role === "assistant")?.content.trim();
-    const answersQuestion = Boolean(lastReply?.endsWith("?")) && /^(?:yes|y|yeah|yep|no|haan|ha)[.!]*$/i.test(text);
+    const answersQuestion = messages.at(-1)?.cartEditPending ||
+      (Boolean(lastReply?.endsWith("?")) && /^(?:yes|y|yeah|yep|no|haan|ha)[.!]*$/i.test(text));
     if (preview && /^(?:(?:proceed|go|take me) to|open|show) (?:the |my )?cart[.!]*$/i.test(text)) {
       setDraft("");
       setCartOpen(true);
@@ -1313,15 +1316,19 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
         } else if (eventName === "text" && typeof data.text === "string") {
           assistantCompleted = true;
           const suggestions = Array.isArray(data.suggestions) ? data.suggestions as ChatDishSuggestion[] : undefined;
+          const reply: ChatMessage = {
+            role: "assistant", content: data.text, cartEditPending: data.cartEditPending === true,
+            ...(suggestions ? { suggestions } : {}),
+          };
           if (!assistantStarted) {
             assistantStarted = true;
-            setMessages((current) => [...current, { role: "assistant", content: data.text as string, ...(suggestions ? { suggestions } : {}) }]);
+            setMessages((current) => [...current, reply]);
           } else {
             setMessages((current) => {
               const next = [...current];
               const last = next[next.length - 1];
               if (last?.role === "assistant") {
-                next[next.length - 1] = { ...last, content: data.text as string, ...(suggestions ? { suggestions } : {}) };
+                next[next.length - 1] = { ...last, ...reply };
               }
               return next;
             });
@@ -2326,6 +2333,14 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
                         ))}
                       </div>
                     )}
+                    {message.cartEditPending && index === messages.length - 1 && (
+                      <div className="chat-cart-switch">
+                        <div>
+                          <button type="button" className="primary-button" disabled={chatBusy} onClick={() => void sendMessage("apply change")}>Apply change</button>
+                          <button type="button" className="secondary-button" disabled={chatBusy} onClick={() => void sendMessage("no")}>Keep my cart</button>
+                        </div>
+                      </div>
+                    )}
                     {message.quantityPrompt && (
                       <div className="chat-quantity-picker">
                         {message.quantitySelected ? (
@@ -2472,7 +2487,7 @@ function DinerSession({ onSignOut, loginRequired, setLoginRequired }: {
               ) : <p className="chat-history-empty">Your conversations will appear here.</p>}
             </aside>
           )}
-          <form className="composer widget-composer" onSubmit={(event) => void sendMessage(event)}>
+          <form className="composer widget-composer" onSubmit={(event) => { event.preventDefault(); void sendMessage(); }}>
             <textarea
               value={draft}
               onChange={(event) => setDraft(event.target.value)}

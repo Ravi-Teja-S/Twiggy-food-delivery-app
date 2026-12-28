@@ -106,10 +106,11 @@ it("resolves the second distinct restaurant in card order", async () => {
 });
 it("sets the absolute quantity only for a single cart item", async () => {
   history = [];
-  mocks.cart.mockResolvedValue({ items: dishes.slice(0, 1) });
-  mocks.update.mockResolvedValue({ totalAmount: 300 });
+  mocks.cart.mockResolvedValue({ items: [{ ...dishes[0], quantity: 1 }] });
+  mocks.update.mockResolvedValue({ items: [{ ...dishes[0], quantity: 2 }], totalAmount: 300 });
   expect(await turn("Actually, make it two.")).toContain("300");
-  expect(mocks.update).toHaveBeenCalledWith(expect.objectContaining({ id: "u" }), "0", 2);
+  expect(mocks.update).toHaveBeenCalledWith(expect.objectContaining({ id: "u" }), "0", 2,
+    expect.objectContaining({ expectedQuantity: 1, snapshot: expect.any(String) }));
 });
 it("clarifies ambiguous edits without writing", async () => {
   history = [];

@@ -1,3 +1,4 @@
+import { quantityInput, resultingQuantity } from "./cart-edits";
 import { z } from "zod";
 import {
   addToCart,
@@ -38,6 +39,7 @@ export const toolInputSchemas = {
     quantity: z.number().int().min(1).max(50).optional().describe("Replacement quantity. Omit to preserve the original count."),
     budgetLimit,
   }),
+  update_cart_quantity: quantityInput,
   remove_cart_item: z.strictObject({
     dishId: z.string().trim().min(1).max(32).describe("Exact cart.items[].id from view_cart. Removes all units of this dish."),
   }),
@@ -62,9 +64,10 @@ export const toolDescriptions = {
   search_restaurants: "Browse restaurants. Show restaurants[].name, cuisine, rating and etaMinutes. Use an open result's id for get_menu. Recheck individual dishes against preferences.",
   get_menu: `Read restaurant and its full dishes array. Check restaurant.isOpen and reapply search filters. prepMinutes excludes travel. ${safety}`,
   add_to_cart: `Only after the diner selects a previewed dish and asks to add it. Never retry blindly. ${cartResult} Ask whether to browse more or check out.`,
+  update_cart_quantity: `Change one existing dish on explicit request. Read view_cart first. Use the observed expectedQuantity. Never retry a stale edit. Ask if ambiguous. ${cartResult}`,
   remove_cart_item: `Only remove a whole dish on explicit request. Use view_cart first and ask if ambiguous. Never use for a partial decrease. ${cartResult}`,
   replace_cart_item: `Only for a requested swap. First view_cart and verify the replacement on the same menu. ${cartResult}`,
-  view_cart: `Read the current cart before edits or checkout. Empty items means no order to preview. ${cartResult}`,
+  view_cart: `Read current items, unit prices, diet, spice, prep time and listed allergens for questions or before edits. Never infer unlisted ingredients or allergy safety. Empty items means no order to preview. ${cartResult}`,
   preview_order: "Review checkout without placing an order. Show restaurantName, items with quantities, totalAmount in INR, etaMinutes and deliveryLocation (address and city). Ask for explicit approval. If requiresAdditionalConfirmation, ask separately for additional approval. Refresh after expiry or any cart or destination change.",
   place_order: "Submit only after explicit approval of the exact preview and destination. Report placement only on status PLACED. Share id, restaurantName, totalAmount and etaMinutes. Never retry blindly.",
   track_order: "Read status and updatedAt for the selected order. etaMinutes is the original estimate, not a countdown. Do not infer live location.",
@@ -73,7 +76,7 @@ export const toolDescriptions = {
 
 // Cart additions and placement belong to the UI and server approval flow.
 const chatTools = [
-  "search_dishes", "search_restaurants", "get_menu", "add_to_cart", "replace_cart_item", "remove_cart_item",
+  "search_dishes", "search_restaurants", "get_menu", "add_to_cart", "replace_cart_item", "remove_cart_item", "update_cart_quantity",
   "view_cart", "preview_order", "track_order", "cancel_order",
 ] as const satisfies readonly CommerceToolName[];
 
@@ -88,6 +91,27 @@ export const sarvamTools = chatTools.map((name) => {
     function: { name, description: toolDescriptions[name], parameters: { ...parameters, additionalProperties: false } },
   };
 });
+
+export async function executeCartTool(
+  name: "view_cart" | "remove_cart_item" | "update_cart_quantity",
+  rawInput: unknown,
+  user: AuthenticatedUser,
+  snapshot?: string,
+) {
+  if (name === "view_cart") {
+    toolInputSchemas.view_cart.parse(rawInput);
+    return { cart: await viewCart(user.id) };
+  }
+  const expected = snapshot === undefined ? {} : { snapshot };
+  if (name === "remove_cart_item") {
+    const { dishId } = toolInputSchemas.remove_cart_item.parse(rawInput);
+    return { cart: await updateCartItemQuantity(user, dishId, 0, expected) };
+  }
+  const input = quantityInput.parse(rawInput);
+  return { cart: await updateCartItemQuantity(user, input.dishId, resultingQuantity(input), {
+    ...expected, expectedQuantity: input.expectedQuantity, budgetLimit: input.budgetLimit,
+  }) };
+}
 
 export async function executeAgentTool(
   name: CommerceToolName,
@@ -130,13 +154,10 @@ export async function executeAgentTool(
         ),
       };
     }
-    case "remove_cart_item": {
-      const { dishId } = toolInputSchemas.remove_cart_item.parse(rawInput);
-      return { cart: await updateCartItemQuantity(user, dishId, 0) };
-    }
+    case "remove_cart_item":
+    case "update_cart_quantity":
     case "view_cart":
-      toolInputSchemas.view_cart.parse(rawInput);
-      return { cart: await viewCart(user.id) };
+      return executeCartTool(name, rawInput, user);
     case "preview_order": {
       const input = toolInputSchemas.preview_order.parse(rawInput);
       const preview = await previewOrder(user, requestedBudget ?? input.budgetLimit);

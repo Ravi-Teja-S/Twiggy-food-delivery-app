@@ -82,7 +82,8 @@ Send `Authorization: Bearer <token>` on every request. With MCP Inspector, run `
 | `add_to_cart` | Add a selected dish |
 | `remove_cart_item` | Remove all units of one dish using its `dishId` from `view_cart`. Preview again before checkout. |
 | `replace_cart_item` | Swap a dish within the same restaurant |
-| `view_cart` | Read the cart |
+| `update_cart_quantity` | Set, increase, decrease or multiply the count of one existing dish. Supply its current `expectedQuantity` from `view_cart`. |
+| `view_cart` | Read current quantities, prices, spice, diet, listed allergens and preparation times. |
 | `preview_order` | Create a confirmation ID for the exact cart and destination |
 | `place_order` | Place the previewed order |
 | `track_order` | Read order status |
@@ -90,7 +91,25 @@ Send `Authorization: Bearer <token>` on every request. With MCP Inspector, run `
 
 For the next search page, send `{ ...result.searchContext, cursor: result.nextCursor }`. Stop when `nextCursor` is null. Pass `deliveryConfirmed: true` to `place_order` only after the diner approves the preview. Totals above ₹2,000 also need `highValueConfirmed: true`.
 
+### Editing a cart
+
+Genie and MCP share the same cart operations. For example, to double an existing quantity of two, call `update_cart_quantity` with the dish ID returned by `view_cart`.
+
+```json
+{ "dishId": "D0001", "operation": "MULTIPLY", "quantity": 2, "expectedQuantity": 2 }
+```
+
+Use `SET` for an absolute count and `INCREASE` or `DECREASE` for a relative change. The result must be 1–50. Use `remove_cart_item` for the whole line. If the observed count is stale, read the cart again and ask the diner before retrying. Successful edits require a fresh checkout preview.
+
+In Genie, direct requests such as “make it two” with one cart item can run locally. For an edit inferred by Sarvam, Genie shows the proposed change and total. Choose **Apply change** or **Keep my cart** within two minutes. This decision applies only to the cart edit. Checkout has its own approval. External MCP clients manage their own interaction with the diner.
+
 ## Feature status
+
+### Genie cart routing
+
+Genie now includes the active cart, Shopping Cycle constraints, visible suggestions, and relevant Conversation context when Sarvam handles an unresolved cart request. Cart questions are answered from verified `view_cart` data without changing preferences or invalidating an open Order Preview. Model-inferred edits remain proposals: the diner must choose **Apply change** or **Keep my cart**, and successful edits require a fresh preview.
+
+The implementation keeps deterministic shortcuts for explicit quantity and removal commands, uses server-computed totals and quantities, and rejects stale proposals through cart snapshots and the existing user lock. See [the routing specification](docs/specs/genie-cart-routing.md) and [the acceptance plan](docs/specs/genie-cart-acceptance.md).
 
 | Feature | Status | Where |
 | --- | --- | --- |
@@ -100,7 +119,7 @@ For the next search page, send `{ ...result.searchContext, cursor: result.nextCu
 | Single-use, expiring order confirmation | Done | `previewOrder`, `placeOrder` |
 | Extra approval above ₹2,000 | Done | `placeOrder` |
 | Restaurant descriptions kept from the model | Done | `agent.ts`, `mcp-server.ts` |
-| MCP server, 11 tools with input and output schemas | Done | `src/lib/mcp-server.ts` |
+| MCP server, 12 tools with input and output schemas | Done | `src/lib/mcp-server.ts` |
 | Genie chat with streaming and tool trace | Done | `src/lib/agent.ts` |
 | Indian-language and code-mixed dish requests | Done, model dependent | `agent.ts` system prompt |
 | Order status and tracking | Simulated | Status follows elapsed time |
