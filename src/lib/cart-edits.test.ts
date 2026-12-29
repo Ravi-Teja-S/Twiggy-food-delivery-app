@@ -4,6 +4,7 @@ import { quantityInput, resultingQuantity } from "./cart-edits";
 import { sarvamTools } from "./tool-specs";
 
 const db = vi.hoisted(() => ({ query: vi.fn(), view: vi.fn(), update: vi.fn() }));
+vi.mock("@/lib/genie/decide-preferences", () => ({ decidePreferences: async () => undefined }));
 vi.mock("./db", () => ({ query: db.query, withUserLock: (_: string, run: () => unknown) => run() }));
 vi.mock("./commerce", () => ({ viewCart: db.view, updateCartItemQuantity: db.update }));
 
@@ -36,6 +37,14 @@ function propose(name: string, args: unknown, count = 1) {
     index, id: "call" + index, function: { name, arguments: JSON.stringify(args) },
   }));
   vi.mocked(fetch).mockResolvedValueOnce(new Response("data: " + JSON.stringify({ choices: [{ delta: { tool_calls } }] }) + "\n\n"));
+  if (name === "view_cart") {
+    vi.mocked(fetch).mockImplementationOnce(async (_, init) => {
+      const result = JSON.parse(String(init?.body)).messages.at(-1);
+      expect(result.name).toBe("view_cart");
+      const delta = { content: JSON.parse(result.content).facts };
+      return new Response("data: " + JSON.stringify({ choices: [{ delta }] }) + "\n\n");
+    });
+  }
 }
 
 async function turn(text: string) {

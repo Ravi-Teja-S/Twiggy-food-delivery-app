@@ -15,11 +15,19 @@ export async function* agentSteps(
 ) {
   const tools = await connectTools(user);
   try {
+    let retryText = false;
     for (let i = 0; i < maxIterations; i++) {
       signal.throwIfAborted();
       const response = await readSarvamStream(
-        [{ role: "system", content: prompt() }, ...messages], signal, tools.definitions,
+        [{ role: "system", content: prompt() + (retryText ? "\nAnswer briefly from existing results. Do not repeat any actions." : "") }, ...messages],
+        signal, retryText ? [] : tools.definitions,
       );
+      if (!retryText && i + 1 < maxIterations && !response.toolCalls.length &&
+          (response.finishReason === "length" || !response.message.content?.trim())) {
+        retryText = true;
+        continue;
+      }
+      if (retryText && response.toolCalls.length) throw new Error("Unexpected action during a text-only retry.");
       yield { response, tools, lastStep: i === maxIterations - 1 };
       if (!response.toolCalls.length) return;
     }

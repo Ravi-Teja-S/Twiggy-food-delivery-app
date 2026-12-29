@@ -40,8 +40,37 @@ type SarvamStreamResult = {
 function getModelMessages(messages: ModelMessage[]) {
   // Local searches are saved for follow-ups but have no matching model tool call.
   const calls = new Set(messages.flatMap(m => m.role === "assistant" ? m.tool_calls?.map(c => c.id) ?? [] : []));
+  const latestDiscovery = messages.findLast(m => m.role === "tool" &&
+    (m.name === "get_menu" || m.name === "search_dishes" || m.name === "search_restaurants"));
   return messages.filter(m => m.role !== "tool" || calls.has(m.tool_call_id ?? "")).map((message) => {
     const modelMessage = { ...message } as ChatMessage;
+    // Preserve the raw menu in storage for server-side validation. The model
+    // only needs the eligible choices from the current search, not stale rows.
+    if (message.role === "tool" && message.name === "get_menu" && message.content) {
+      try {
+        const menu = JSON.parse(message.content);
+        if (menu.restaurant && Array.isArray(menu.dishes)) {
+          const eligible = new Set(menu.eligibleDishIds ?? []);
+          modelMessage.content = JSON.stringify(message === latestDiscovery
+            ? { ...menu, dishes: menu.dishes.filter((dish: { id: string }) => eligible.has(dish.id)) }
+            : { restaurant: menu.restaurant, superseded: true });
+        }
+      } catch {
+        modelMessage.content = JSON.stringify({ error: "Refresh the menu before selecting a dish." });
+      }
+    }
+    if (message.role === "tool" && message.name === "search_restaurants" && message.content) {
+      try {
+        const result = JSON.parse(message.content);
+        // A categorical price band is easily mistaken for an actual dish price.
+        if (Array.isArray(result.restaurants)) {
+          for (const restaurant of result.restaurants) delete restaurant.priceBand;
+          modelMessage.content = JSON.stringify(result);
+        }
+      } catch {
+        // Legacy results may be plain text.
+      }
+    }
     delete modelMessage.resetDiscovery;
     delete modelMessage.suggestions;
     delete modelMessage.suggestionCity;
@@ -57,6 +86,7 @@ export async function readSarvamStream(
   messages: ModelMessage[],
   signal: AbortSignal,
   tools: readonly unknown[],
+  toolChoice: "auto" | "required" = "auto",
 ): Promise<SarvamStreamResult> {
   const apiKey = process.env.SARVAM_API_KEY;
   if (!apiKey) {
@@ -74,13 +104,11 @@ export async function readSarvamStream(
     body: JSON.stringify({
       model,
       messages: getModelMessages(messages),
-      tools,
-      temperature: 0.1,
-      tool_choice: "auto",
-      parallel_tool_calls: false,
+      temperature: toolChoice === "required" ? 0 : 0.1,
+      ...(tools.length ? { tools, tool_choice: toolChoice, parallel_tool_calls: false } : {}),
       stream: true,
       stream_options: { include_usage: true },
-      max_tokens: 1200,
+      max_tokens: tools.length ? 1800 : 3000,
       ...(model === "sarvam-105b-conversations" ? {} : { reasoning_effort: "medium" }),
     }),
     signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),

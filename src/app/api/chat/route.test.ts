@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { POST } from "./route";
 
 const query = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/genie/decide-preferences", () => ({ decidePreferences: async () => undefined }));
 vi.mock("@/lib/db", () => ({ query, withUserLock: (_: string, run: () => unknown) => run() }));
 vi.mock("@/lib/commerce", () => ({ viewCart: async () => ({ items: [], totalAmount: 0 }) }));
 

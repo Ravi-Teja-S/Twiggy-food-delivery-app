@@ -4,6 +4,7 @@ import { hasAllergenConflict } from "./guardrails";
 import { sarvamTools } from "./tool-specs";
 
 const mocks = vi.hoisted(() => ({ query: vi.fn(), cart: vi.fn(), orders: vi.fn(), update: vi.fn(), add: vi.fn() }));
+vi.mock("@/lib/genie/decide-preferences", () => ({ decidePreferences: async () => undefined }));
 vi.mock("./db", () => ({ query: mocks.query, withUserLock: (_id: string, run: () => unknown) => run() }));
 vi.mock("./commerce", () => ({ viewCart: mocks.cart, updateCartItemQuantity: mocks.update, listOrders: mocks.orders, addToCart: mocks.add }));
 

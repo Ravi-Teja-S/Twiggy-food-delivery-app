@@ -6,6 +6,7 @@ import { parseFollowUp } from "./follow-up";
 const mocks = vi.hoisted(() => ({
   query: vi.fn(), cart: vi.fn(), update: vi.fn(), search: vi.fn(),
 }));
+vi.mock("@/lib/genie/decide-preferences", () => ({ decidePreferences: async () => undefined }));
 vi.mock("./db", () => ({
   query: mocks.query, withUserLock: (_id: string, run: () => unknown) => run(),
 }));
