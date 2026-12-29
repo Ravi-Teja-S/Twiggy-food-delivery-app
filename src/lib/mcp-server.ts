@@ -10,10 +10,10 @@ import {
   searchDishes,
   searchRestaurants,
   trackOrder,
-} from "@/lib/commerce";
+} from "./commerce";
 import { searchContextSchema } from "./dish-search";
-import { executeCartTool, toolDescriptions, toolInputSchemas } from "@/lib/tool-specs";
-import type { AuthenticatedUser } from "@/lib/types";
+import { executeCartTool, toolDescriptions, toolInputSchemas } from "./tool-specs";
+import type { AuthenticatedUser } from "./types";
 
 const dishSchema = z.object({
   id: z.string(),
@@ -57,11 +57,15 @@ const restaurantResultSchema = z.object({
   cuisine: z.string(),
   rating: z.number(),
   isOpen: z.boolean(),
+  closedLabel: portableNullableStringSchema.optional(),
+  nextChangeAt: z.union([z.number(), z.null()]).optional(),
   priceBand: z.number(),
   fastestPrepMinutes: z.number(),
   travelMinutes: z.number(),
   etaMinutes: z.number(),
   etaSource: z.enum(["google_routes", "haversine"]),
+  latitude: z.number(),
+  longitude: z.number(),
 });
 
 type ToolOutput = Record<string, unknown>;
