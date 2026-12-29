@@ -75,11 +75,8 @@ export const toolDescriptions = {
   cancel_order: "Only for an explicit cancellation request identifying one order before dispatch. Report cancellation only on status CANCELLED with the requested id. Do not promise a refund.",
 } satisfies Record<CommerceToolName, string>;
 
-// Cart additions and placement belong to the UI and server approval flow.
-const chatTools = [
-  "search_dishes", "search_restaurants", "get_menu", "add_to_cart", "replace_cart_item", "remove_cart_item", "update_cart_quantity",
-  "view_cart", "preview_order", "track_order", "cancel_order",
-] as const satisfies readonly CommerceToolName[];
+// Expose the full MCP catalog. Chat intercepts actions that need diner approval.
+const chatTools = Object.keys(toolInputSchemas) as CommerceToolName[];
 
 export const sarvamTools = chatTools.map((name) => {
   const schema = name === "search_restaurants"

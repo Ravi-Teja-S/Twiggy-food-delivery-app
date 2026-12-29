@@ -6,7 +6,7 @@ import { createTwiggyMcpServer } from "./mcp-server";
 import { sarvamTools, toolInputSchemas } from "./tool-specs";
 import type { AuthenticatedUser } from "./types";
 
-it("exposes documented MCP contracts without advertising UI-only operations to Genie", async () => {
+it("exposes documented MCP contracts to Genie including place_order", async () => {
   const server = createTwiggyMcpServer({} as AuthenticatedUser);
   const client = new Client({ name: "contract-test", version: "1" });
   const [left, right] = InMemoryTransport.createLinkedPair();
@@ -23,7 +23,7 @@ it("exposes documented MCP contracts without advertising UI-only operations to G
     }
     const chat = JSON.parse(JSON.stringify(sarvamTools)) as typeof sarvamTools;
     expect(chat.map(t => t.function.name).sort()).toEqual(
-      tools.map(t => t.name).filter(n => !["place_order"].includes(n)).sort(),
+      tools.map(t => t.name).sort(),
     );
     for (const { function: fn } of chat) {
       expect(fn.parameters).toMatchObject({ type: "object", additionalProperties: false });

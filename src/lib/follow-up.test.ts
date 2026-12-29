@@ -18,6 +18,7 @@ const context = { city: user.city, query: "dosa", cuisines: ["South Indian"], ve
 const dishes = ["A", "A", "B"].map((restaurantName, i) => ({
   name: "Dosa " + i, id: String(i), restaurantName, restaurantId: restaurantName,
   price: 150 - i * 10, etaMinutes: 20 + i, rating: 4, spiceLevel: 3, prepMinutes: 5,
+  vegType: "veg", jainFriendly: false, allergens: [],
   exactMatch: true, cuisine: "South Indian", orderability: { allowed: true, reasons: [] },
 }));
 const page = { dishes, searchContext: context, nextCursor: "3.0123456789abcdef" };
@@ -186,9 +187,12 @@ it.each([
 ])("keeps meal and allergy words out of dish names for %s", async (text, cuisine) => {
   history = [];
   vi.stubEnv("SARVAM_API_KEY", "test-only");
-  vi.stubGlobal("fetch", vi.fn().mockImplementation(() => new Response(
-    'data: {"choices":[{"delta":{"content":"Please choose."}}]}\n\ndata: [DONE]\n\n',
-  )));
+  const stream = (delta: object) => new Response("data: " + JSON.stringify({ choices: [{ delta }] }) + "\n\n");
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(stream({ tool_calls: [{ index: 0, id: "browse", function: {
+      name: "search_dishes", arguments: JSON.stringify(cuisine ? { cuisines: [cuisine] } : {}),
+    } }] }))
+    .mockResolvedValueOnce(stream({ content: "Please choose." })));
   try {
     await turn(text);
     const filters = mocks.search.mock.calls[0]?.[1];
