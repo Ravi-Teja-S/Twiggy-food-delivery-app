@@ -23,6 +23,7 @@ export const toolInputSchemas = {
   search_dishes: dishSearchSchema,
   search_restaurants: z.object({
     ...filters,
+    restaurantName: z.string().trim().min(1).max(120).optional().describe("Full or partial restaurant name. Omit branch numbers unless provided. Do not infer cuisine from the name."),
     cuisine: z.string().trim().min(1).max(80).optional().describe("One cuisine. Omit to browse across cuisines."),
   }),
   get_menu: z.object({
@@ -61,7 +62,7 @@ const cartResult = "Read cart.items (price per unit, quantity) and cart.totalAmo
 
 export const toolDescriptions = {
   search_dishes: `Find dishes across open menus. Show up to three dishes with name, restaurantName, price in INR and etaMinutes. For a named query, label exactMatch=false as an alternative. ${safety} If dishes is empty, explain the filters and ask what to change. For more, copy searchContext fields to the top level and set cursor to nextCursor. Stop when nextCursor is null. Drop cursor when changing filters. Wait for selection.`,
-  search_restaurants: "Browse restaurants. Show restaurants[].name, cuisine, rating and etaMinutes. Use an open result's id for get_menu. Recheck individual dishes against preferences.",
+  search_restaurants: "Find open restaurants. For a named restaurant or opening status use restaurantName alone, regardless of cuisine. If absent, say you could not verify it as open. Use the result's id for get_menu only when the diner wants the menu.",
   get_menu: `Read restaurant and its full dishes array. Check restaurant.isOpen and reapply search filters. prepMinutes excludes travel. ${safety}`,
   add_to_cart: `Only after the diner selects a previewed dish and asks to add it. Never retry blindly. ${cartResult} Ask whether to browse more or check out.`,
   update_cart_quantity: `Change one existing dish on explicit request. Read view_cart first. Use the observed expectedQuantity. Never retry a stale edit. Ask if ambiguous. ${cartResult}`,

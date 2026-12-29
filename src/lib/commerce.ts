@@ -257,6 +257,7 @@ export async function searchRestaurants(
   profile: AuthenticatedUser,
   input: {
     includeClosed?: boolean | undefined;
+    restaurantName?: string | undefined;
     city?: string | undefined;
     cuisine?: string | undefined;
     query?: string | undefined;
@@ -277,6 +278,7 @@ export async function searchRestaurants(
             r.rating, r.open_hours, r.is_open, r.price_band
      FROM restaurants r
      WHERE lower(r.city) = lower($1)
+       AND ($6::text IS NULL OR position(lower($6) in lower(r.name)) > 0)
        AND ($2::text IS NULL OR lower(r.cuisine) LIKE '%' || lower($2) || '%')
        AND ($3::numeric IS NULL OR r.rating >= $3)
        AND ($4::integer IS NULL OR EXISTS (
@@ -296,6 +298,7 @@ export async function searchRestaurants(
       input.minRating ?? null,
       input.maxPrice ?? null,
       input.query?.trim().toLowerCase() || null,
+      input.restaurantName?.trim() || null,
     ],
   );
   const restaurants = restaurantResult.rows
