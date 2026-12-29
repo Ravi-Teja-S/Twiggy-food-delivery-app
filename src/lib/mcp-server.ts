@@ -155,11 +155,12 @@ export function createTwiggyMcpServer(user: AuthenticatedUser): McpServer {
           isOpen: z.boolean(),
         }),
         dishes: z.array(menuDishSchema),
+        totalDishes: z.number().int(),
       }),
     },
-    async ({ restaurantId }) => {
+    async input => {
       try {
-        return success(await getMenu(restaurantId, user));
+        return success(await getMenu(input.restaurantId, user, input));
       } catch (error) {
         return failure(error);
       }

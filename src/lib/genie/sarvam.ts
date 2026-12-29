@@ -86,7 +86,6 @@ export async function readSarvamStream(
   messages: ModelMessage[],
   signal: AbortSignal,
   tools: readonly unknown[],
-  toolChoice: "auto" | "required" = "auto",
 ): Promise<SarvamStreamResult> {
   const apiKey = process.env.SARVAM_API_KEY;
   if (!apiKey) {
@@ -104,8 +103,8 @@ export async function readSarvamStream(
     body: JSON.stringify({
       model,
       messages: getModelMessages(messages),
-      temperature: toolChoice === "required" ? 0 : 0.1,
-      ...(tools.length ? { tools, tool_choice: toolChoice, parallel_tool_calls: false } : {}),
+      temperature: 0.1,
+      ...(tools.length ? { tools, tool_choice: "auto", parallel_tool_calls: false } : {}),
       stream: true,
       stream_options: { include_usage: true },
       max_tokens: tools.length ? 1800 : 3000,

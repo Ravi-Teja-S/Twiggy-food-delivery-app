@@ -4,7 +4,6 @@ import { toolInputSchemas } from "../tool-specs";
 import { connectTools, currentDate } from "./tools";
 
 const db = vi.hoisted(() => ({ query: vi.fn(), cart: vi.fn(), place: vi.fn(), preview: vi.fn() }));
-vi.mock("@/lib/genie/decide-preferences", () => ({ decidePreferences: async () => undefined }));
 vi.mock("../db", () => ({ query: db.query, withUserLock: (_: string, run: () => unknown) => run() }));
 vi.mock("../commerce", () => ({ viewCart: db.cart, placeOrder: db.place, previewOrder: db.preview }));
 

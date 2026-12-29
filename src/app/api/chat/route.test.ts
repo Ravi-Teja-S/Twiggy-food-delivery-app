@@ -2,7 +2,6 @@ import { afterEach, expect, it, vi } from "vitest";
 import { POST } from "./route";
 
 const query = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/genie/decide-preferences", () => ({ decidePreferences: async () => undefined }));
 vi.mock("@/lib/db", () => ({ query, withUserLock: (_: string, run: () => unknown) => run() }));
 vi.mock("@/lib/commerce", () => ({ viewCart: async () => ({ items: [], totalAmount: 0 }) }));
 
@@ -43,9 +42,10 @@ it("refreshes Twiggy's restricted profile from the authenticated database row on
     expect(prompt).not.toMatch(/user-1|private@example|Private street|18\.52|73\.85|Mumbai|nonexistent|\{user_profile\}/);
     const profile = JSON.parse(prompt.split("### Active User Profile Context\n")[1]!.split("\n")[0]!);
     expect(profile).toEqual({
-      city, diet: row.diet, allergens: [...row.allergens, "soy"], budget: row.default_budget,
-      max_total: 300, maxEtaMinutes: 25,
+      diet: row.diet, allergens: row.allergens,
     });
+    const search = JSON.parse(prompt.split("### Current search context\n")[1]!.split("\n")[0]!);
+    expect(search).toEqual({ city, budget: row.default_budget });
     row.diet = "jain";
     row.allergens = ["peanut"];
     row.default_budget = 450;

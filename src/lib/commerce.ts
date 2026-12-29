@@ -1,5 +1,4 @@
 import { cartSnapshot } from "./cart-edits";
-import { applyShoppingConstraints, readShoppingConstraints } from "./shopping-constraints";
 import { restaurantHours } from "./restaurant-hours";
 import { catalogCuisineTypes, searchContextSchema, type DishDiscoveryInput } from "./dish-search";
 import { createHash, randomUUID } from "node:crypto";
@@ -214,10 +213,6 @@ export async function abandonActiveCart(userId: string): Promise<void> {
     if (cart) {
       await client.query("UPDATE carts SET status = 'ABANDONED', updated_at = now() WHERE id = $1", [cart.id]);
     }
-    await client.query(
-      "UPDATE user_shopping_state SET constraints = '{}'::jsonb, updated_at = now() WHERE user_id = $1",
-      [userId],
-    );
   });
 }
 
@@ -245,10 +240,6 @@ export async function cancelActiveCartAndPreview(userId: string): Promise<Cart> 
     if (cart) {
       await client.query("UPDATE carts SET status = 'ABANDONED', updated_at = now() WHERE id = $1", [cart.id]);
     }
-    await client.query(
-      "UPDATE user_shopping_state SET constraints = '{}'::jsonb, updated_at = now() WHERE user_id = $1",
-      [userId],
-    );
     return { id: null, restaurantId: null, restaurantName: null, items: [], totalAmount: 0 };
   });
 }
@@ -425,7 +416,10 @@ export async function getFeaturedMenus(
   }));
 }
 
-export async function getMenu(restaurantId: string, profile: AuthenticatedUser) {
+export async function getMenu(
+  restaurantId: string, profile: AuthenticatedUser,
+  options: Pick<DishDiscoveryInput, "spicy" | "maxPrice" | "maxEtaMinutes"> = {},
+) {
   const restaurant = await findRestaurantById(restaurantId);
   if (!restaurant) {
     throw new HttpError(404, "Restaurant not found.");
@@ -436,6 +430,11 @@ export async function getMenu(restaurantId: string, profile: AuthenticatedUser) 
      FROM dishes WHERE restaurant_id = $1 ORDER BY id`,
     [restaurantId],
   );
+  const travel = options.maxEtaMinutes === undefined ? 0 : (await estimateTravelMinutes(restaurant, profile)).minutes;
+  const dishes = result.rows.map(mapDish).filter(dish =>
+    (options.spicy === undefined || options.spicy === (dish.spiceLevel >= 3)) &&
+    (options.maxPrice === undefined || dish.price <= options.maxPrice) &&
+    (options.maxEtaMinutes === undefined || dish.prepMinutes + travel <= options.maxEtaMinutes));
   return {
     restaurant: {
       id: restaurant.id,
@@ -445,7 +444,8 @@ export async function getMenu(restaurantId: string, profile: AuthenticatedUser) 
       rating: restaurant.rating,
       isOpen: restaurantIsOpen(restaurant),
     },
-    dishes: result.rows.map(mapDish).map((dish) => ({
+    totalDishes: result.rows.length,
+    dishes: dishes.map((dish) => ({
       ...dish,
       orderability: evaluateDishOrderability(dish, profile),
     })),
@@ -551,19 +551,13 @@ export async function addToCart(
   if (!dish) {
     throw new HttpError(404, "Dish not found.");
   }
-  const stateResult = await query<{ constraints: unknown }>(
-    "SELECT constraints FROM user_shopping_state WHERE user_id = $1",
-    [user.id],
-  );
-  const state = readShoppingConstraints(stateResult.rows[0]?.constraints);
-  const effectiveUser = applyShoppingConstraints(user, state);
-  assertDishAllowed(dish, effectiveUser);
+  assertDishAllowed(dish, user);
   const restaurant = await findRestaurantById(dish.restaurantId);
   if (!restaurant || !restaurantIsOpen(restaurant)) {
     throw new HttpError(409, "This restaurant is closed and cannot take orders.");
   }
-  if (!sameCity(restaurant.city, effectiveUser.city)) {
-    throw new HttpError(409, `Orders can only be delivered within one city. This restaurant is in ${restaurant.city}, but your Delivery City is ${effectiveUser.city}.`);
+  if (!sameCity(restaurant.city, user.city)) {
+    throw new HttpError(409, `Orders can only be delivered within one city. This restaurant is in ${restaurant.city}, but your Delivery City is ${user.city}.`);
   }
 
   return inTransaction(async (client) => {
@@ -613,7 +607,7 @@ export async function addToCart(
       throw new HttpError(409, "Dish quantity limit would be exceeded.");
     }
     const cartAfterInsert = await readCartRows(client, user.id);
-    const effectiveBudget = stricterBudget(budgetLimit, state.budgetLimit);
+    const effectiveBudget = budgetLimit;
     if (effectiveBudget !== undefined && cartAfterInsert.totalAmount > effectiveBudget) {
       throw new HttpError(
         409,
@@ -635,11 +629,6 @@ export async function updateCartItemQuantity(
     throw new HttpError(400, "Quantity must be between 0 and 50.");
   }
   return inTransaction(async (client) => {
-    const stateResult = await client.query<{ constraints: unknown }>(
-      "SELECT constraints FROM user_shopping_state WHERE user_id = $1 FOR UPDATE",
-      [user.id],
-    );
-    const state = readShoppingConstraints(stateResult.rows[0]?.constraints);
     // Match checkout lock order. A rejected edit rolls back invalidation too.
     await invalidatePreviews(client, user.id);
     const cart = await readCartRows(client, user.id);
@@ -653,17 +642,13 @@ export async function updateCartItemQuantity(
     // Shared assistant edits require an observed count. The existing REST cart
     // editor can still edit saved dishes while a restaurant is closed.
     if (quantity > item.quantity && options.expectedQuantity !== undefined) {
-      const effectiveUser = applyShoppingConstraints(user, state);
-      assertDishAllowed(item, effectiveUser);
+      assertDishAllowed(item, user);
       const restaurant = await findRestaurantById(item.restaurantId, client);
       if (!restaurant || !restaurantIsOpen(restaurant)) throw new HttpError(409, "This restaurant is closed.");
-      if (!sameCity(restaurant.city, effectiveUser.city)) throw new HttpError(409, "Return to your Delivery City before increasing quantities.");
-      if (state.spicy !== undefined && (state.spicy ? item.spiceLevel < 3 : item.spiceLevel > 2)) {
-        throw new HttpError(409, "This dish does not match your spice preference.");
-      }
+      if (!sameCity(restaurant.city, user.city)) throw new HttpError(409, "Return to your Delivery City before increasing quantities.");
     }
     if (quantity > item.quantity) {
-      const limit = state.budgetLimit ?? (options.expectedQuantity === undefined ? undefined : user.budget);
+      const limit = options.expectedQuantity === undefined ? undefined : user.budget;
       const cap = stricterBudget(options.budgetLimit, limit);
       if (cap !== undefined && cart.totalAmount + (quantity - item.quantity) * item.price > cap) {
         throw new HttpError(409, `The cart exceeds your requested budget of ₹${cap}.`);
@@ -697,29 +682,15 @@ export async function replaceCartItem(
   quantity?: number,
   budgetLimit?: number,
 ): Promise<Cart> {
-  const stateResult = await query<{ constraints: unknown }>(
-    "SELECT constraints FROM user_shopping_state WHERE user_id = $1",
-    [user.id],
-  );
-  const state = readShoppingConstraints(stateResult.rows[0]?.constraints);
-  const effectiveUser = applyShoppingConstraints(user, state);
   const replacement = await findDishById(replacementDishId);
   if (!replacement) throw new HttpError(404, "Replacement dish not found.");
-  assertDishAllowed(replacement, effectiveUser);
-  if (state.spicy !== undefined && (state.spicy ? replacement.spiceLevel < 3 : replacement.spiceLevel > 2)) {
-    throw new HttpError(409, "The replacement dish does not match the active spice preference.");
-  }
+  assertDishAllowed(replacement, user);
   const restaurant = await findRestaurantById(replacement.restaurantId);
   if (!restaurant || !restaurantIsOpen(restaurant)) {
     throw new HttpError(409, "This restaurant is closed and cannot take orders.");
   }
-  if (!sameCity(restaurant.city, effectiveUser.city)) {
-    throw new HttpError(409, `Orders can only be delivered within one city. This restaurant is in ${restaurant.city}, but your Delivery City is ${effectiveUser.city}.`);
-  }
-  const travel = await estimateTravelMinutes(restaurant, effectiveUser);
-  const eta = replacement.prepMinutes + travel.minutes;
-  if (state.maxEtaMinutes !== undefined && eta > state.maxEtaMinutes) {
-    throw new HttpError(409, `The replacement dish ETA is ${eta} minutes, above your ${state.maxEtaMinutes}-minute limit.`);
+  if (!sameCity(restaurant.city, user.city)) {
+    throw new HttpError(409, `Orders can only be delivered within one city. This restaurant is in ${restaurant.city}, but your Delivery City is ${user.city}.`);
   }
 
   return inTransaction(async (client) => {
@@ -758,7 +729,7 @@ export async function replaceCartItem(
       [randomUUID(), cart.id, replacementDishId, replacementQuantity],
     );
     const updatedCart = await readCartRows(client, user.id);
-    const effectiveBudget = stricterBudget(budgetLimit, state.budgetLimit);
+    const effectiveBudget = budgetLimit;
     if (effectiveBudget !== undefined && updatedCart.totalAmount > effectiveBudget) {
       throw new HttpError(409, `The replacement would exceed your requested budget of ₹${effectiveBudget}.`);
     }
@@ -771,13 +742,7 @@ export async function previewOrder(
   user: AuthenticatedUser,
   requestedBudget?: number,
 ) {
-  const stateResult = await query<{ constraints: unknown }>(
-    "SELECT constraints FROM user_shopping_state WHERE user_id = $1",
-    [user.id],
-  );
-  const state = readShoppingConstraints(stateResult.rows[0]?.constraints);
-  const effectiveUser = applyShoppingConstraints(user, state);
-  const effectiveBudget = stricterBudget(requestedBudget, state.budgetLimit);
+  const effectiveBudget = requestedBudget;
   const cart = await viewCart(user.id);
   if (!cart.id || !cart.restaurantId || cart.items.length === 0) {
     throw new HttpError(409, "Your cart is empty.");
@@ -786,24 +751,18 @@ export async function previewOrder(
   if (!restaurant || !restaurantIsOpen(restaurant)) {
     throw new HttpError(409, "This restaurant is closed and cannot take orders.");
   }
-  if (!sameCity(restaurant.city, effectiveUser.city)) {
-    throw new HttpError(409, `This cart is saved, but ${restaurant.city} orders can't be delivered to your current Delivery City (${effectiveUser.city}). Clear the cart or start a new shopping cycle to order locally.`);
+  if (!sameCity(restaurant.city, user.city)) {
+    throw new HttpError(409, `This cart is saved, but ${restaurant.city} orders can't be delivered to your current Delivery City (${user.city}). Clear the cart or start a new shopping cycle to order locally.`);
   }
   for (const item of cart.items) {
-    assertDishAllowed(item, effectiveUser);
-    if (state.spicy !== undefined && (state.spicy ? item.spiceLevel < 3 : item.spiceLevel > 2)) {
-      throw new HttpError(409, "A cart dish does not match the active spice preference.");
-    }
+    assertDishAllowed(item, user);
   }
   if (effectiveBudget !== undefined && cart.totalAmount > effectiveBudget) {
     throw new HttpError(409, `The cart exceeds your requested budget of ₹${effectiveBudget}.`);
   }
   const prepMinutes = Math.max(...cart.items.map((item) => item.prepMinutes));
-  const travel = await estimateTravelMinutes(restaurant, effectiveUser);
+  const travel = await estimateTravelMinutes(restaurant, user);
   const etaMinutes = prepMinutes + travel.minutes;
-  if (state.maxEtaMinutes !== undefined && etaMinutes > state.maxEtaMinutes) {
-    throw new HttpError(409, `The cart ETA is ${etaMinutes} minutes, above your ${state.maxEtaMinutes}-minute limit.`);
-  }
   const confirmationId = randomUUID();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
   await query(
@@ -818,7 +777,7 @@ export async function previewOrder(
         dishId: item.id,
         quantity: item.quantity,
         unitPrice: item.price,
-      })), effectiveUser),
+      })), user),
       cart.totalAmount,
       expiresAt,
     ],
@@ -847,12 +806,6 @@ export async function placeOrder(
   deliveryConfirmed = false,
 ) {
   return inTransaction(async (client) => {
-    const stateResult = await client.query<{ constraints: unknown }>(
-      "SELECT constraints FROM user_shopping_state WHERE user_id = $1 FOR UPDATE",
-      [user.id],
-    );
-    const state = readShoppingConstraints(stateResult.rows[0]?.constraints);
-    const effectiveUser = applyShoppingConstraints(user, state);
     const confirmationResult = await client.query<{
       id: string;
       cart_id: string;
@@ -898,7 +851,7 @@ export async function placeOrder(
       dishId: item.id,
       quantity: item.quantity,
       unitPrice: item.price,
-    })), effectiveUser);
+    })), user);
     if (
       cart.id !== confirmation.cart_id ||
       fingerprint !== confirmation.cart_fingerprint ||
@@ -909,28 +862,19 @@ export async function placeOrder(
     if (cart.totalAmount > 2_000 && !highValueConfirmed) {
       throw new HttpError(428, "Orders above ₹2,000 require explicit additional confirmation.");
     }
-    if (state.budgetLimit !== undefined && cart.totalAmount > state.budgetLimit) {
-      throw new HttpError(409, `The cart exceeds your requested budget of ₹${state.budgetLimit}.`);
-    }
 
     const restaurant = await findRestaurantById(cartRecord.restaurant_id, client);
     if (!restaurant || !restaurantIsOpen(restaurant)) {
       throw new HttpError(409, "This restaurant is closed and cannot take orders.");
     }
-    if (!sameCity(restaurant.city, effectiveUser.city)) {
-      throw new HttpError(409, `This cart is saved, but ${restaurant.city} orders can't be delivered to your current Delivery City (${effectiveUser.city}). Clear the cart or start a new shopping cycle to order locally.`);
+    if (!sameCity(restaurant.city, user.city)) {
+      throw new HttpError(409, `This cart is saved, but ${restaurant.city} orders can't be delivered to your current Delivery City (${user.city}). Clear the cart or start a new shopping cycle to order locally.`);
     }
     for (const item of cart.items) {
-      assertDishAllowed(item, effectiveUser);
-      if (state.spicy !== undefined && (state.spicy ? item.spiceLevel < 3 : item.spiceLevel > 2)) {
-        throw new HttpError(409, "A cart dish does not match the active spice preference.");
-      }
+      assertDishAllowed(item, user);
     }
-    const travel = await estimateTravelMinutes(restaurant, effectiveUser);
+    const travel = await estimateTravelMinutes(restaurant, user);
     const etaMinutes = Math.max(...cart.items.map((item) => item.prepMinutes)) + travel.minutes;
-    if (state.maxEtaMinutes !== undefined && etaMinutes > state.maxEtaMinutes) {
-      throw new HttpError(409, `The cart ETA is ${etaMinutes} minutes, above your ${state.maxEtaMinutes}-minute limit.`);
-    }
     const orderId = randomUUID();
     const values = [orderId, user.id, restaurant.id, cart.totalAmount, etaMinutes, user.address ?? null];
     const schema = await client.query("SELECT 1 FROM schema_migrations WHERE version = '007_order_pin'");
@@ -966,10 +910,6 @@ export async function placeOrder(
     );
     await client.query("UPDATE carts SET status = 'CHECKED_OUT', updated_at = now() WHERE id = $1", [cart.id]);
     await client.query("UPDATE order_confirmations SET used_at = now() WHERE id = $1", [confirmation.id]);
-    await client.query(
-      "UPDATE user_shopping_state SET constraints = '{}'::jsonb, updated_at = now() WHERE user_id = $1",
-      [user.id],
-    );
 
     return {
       id: orderId,

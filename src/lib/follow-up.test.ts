@@ -6,7 +6,6 @@ import { parseFollowUp } from "./follow-up";
 const mocks = vi.hoisted(() => ({
   query: vi.fn(), cart: vi.fn(), update: vi.fn(), search: vi.fn(),
 }));
-vi.mock("@/lib/genie/decide-preferences", () => ({ decidePreferences: async () => undefined }));
 vi.mock("./db", () => ({
   query: mocks.query, withUserLock: (_id: string, run: () => unknown) => run(),
 }));
@@ -60,7 +59,7 @@ it.each([
   ["Suggest a vegan dinner", "veg", true],
   ["Suggest a non-veg dinner", "nonveg", false],
   ["Suggest a non vegetarian dinner", "nonveg", false],
-] as const)("persists the requested diet before searching for %s", async (text, diet, vegOnly) => {
+] as const)("narrows this search by diet for %s", async (text, diet, vegOnly) => {
   history = [];
   mocks.search.mockResolvedValue({ ...page, nextCursor: null });
   const events: GenieEvent[] = [];
@@ -70,7 +69,7 @@ it.each([
   expect(profile.diet).toBe(diet);
   expect(Boolean(filters.vegetarian)).toBe(vegOnly);
   const saved = mocks.query.mock.calls.find(([sql]) => sql.includes("INSERT INTO user_shopping_state"));
-  expect(JSON.parse(saved![1][1]).diet).toBe(diet);
+  expect(saved).toBeUndefined();
   if (text.includes("vegan")) {
     expect(profile.allergens).toEqual(expect.arrayContaining(["dairy", "egg"]));
     expect(reply).toContain("can’t verify");
@@ -79,11 +78,10 @@ it.each([
 
 it("retains vegan exclusions and the saved allergy on the next request", async () => {
   history = [];
-  let constraints: unknown;
   mocks.query.mockImplementation((sql: string, values: string[]) => {
-    if (sql.includes("INSERT INTO user_shopping_state")) constraints = JSON.parse(values[1]!);
+    if (sql.includes("INSERT INTO chat_messages")) history.unshift(JSON.parse(values[1]!));
     return { rows: sql.includes("FROM chat_sessions") ? [{ id: "s" }] :
-      sql.includes("FROM user_shopping_state") ? [{ constraints }] : [] };
+      sql.includes("FROM chat_messages") ? history.map(message => ({ message })) : [] };
   });
   mocks.search.mockResolvedValue({ ...page, nextCursor: null });
   const diner = { ...user, diet: "nonveg" as const, allergens: ["peanut"] };

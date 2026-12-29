@@ -27,6 +27,9 @@ export const toolInputSchemas = {
     cuisine: z.string().trim().min(1).max(80).optional().describe("One cuisine. Omit to browse across cuisines."),
   }),
   get_menu: z.object({
+    spicy: filters.spicy,
+    maxPrice: filters.maxPrice,
+    maxEtaMinutes: filters.maxEtaMinutes,
     restaurantId: z.string().min(1).max(32).describe("Copy restaurants[].id from an open search result."),
   }),
   add_to_cart: z.object({
@@ -63,7 +66,7 @@ const cartResult = "Read cart.items (price per unit, quantity) and cart.totalAmo
 export const toolDescriptions = {
   search_dishes: `Find dishes across open menus. Show up to three dishes with name, restaurantName, price in INR and etaMinutes. For a named query, label exactMatch=false as an alternative. ${safety} If dishes is empty, explain the filters and ask what to change. For more, copy searchContext fields to the top level and set cursor to nextCursor. Stop when nextCursor is null. Drop cursor when changing filters. Wait for selection.`,
   search_restaurants: "Find open restaurants. For a named restaurant or opening status use restaurantName alone, regardless of cuisine. If absent, say you could not verify it as open. Use the result's id for get_menu only when the diner wants the menu.",
-  get_menu: `Read restaurant and its full dishes array. Check restaurant.isOpen and reapply search filters. prepMinutes excludes travel. ${safety}`,
+  get_menu: `Search one verified restaurant menu. For heat requests set spicy true for spicy or false for mild. Omit for all levels. prepMinutes excludes travel. ${safety}`,
   add_to_cart: `Only after the diner selects a previewed dish and asks to add it. Never retry blindly. ${cartResult} Ask whether to browse more or check out.`,
   update_cart_quantity: `Change one existing dish on explicit request. Read view_cart first. Use the observed expectedQuantity. Never retry a stale edit. Ask if ambiguous. ${cartResult}`,
   remove_cart_item: `Only remove a whole dish on explicit request. Use view_cart first and ask if ambiguous. Never use for a partial decrease. ${cartResult}`,
@@ -130,7 +133,7 @@ export async function executeAgentTool(
     }
     case "get_menu": {
       const input = toolInputSchemas.get_menu.parse(rawInput);
-      return getMenu(input.restaurantId, user);
+      return getMenu(input.restaurantId, user, input);
     }
     case "add_to_cart": {
       const input = toolInputSchemas.add_to_cart.parse(rawInput);

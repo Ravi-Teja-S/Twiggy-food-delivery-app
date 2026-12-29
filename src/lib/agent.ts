@@ -1,10 +1,9 @@
-import { decidePreferences } from "./genie/decide-preferences";
 import { chatInput, chatOutput, saveMessage, verifySession, type ChatMessage, type DishRecommendation, type GenieEvent } from "./genie/conversation";
 import { systemPrompt } from "./genie/prompt";
 import { currentDate } from "./genie/tools";
 import { agentSteps } from "./genie/flow";
 export { getChatHistory, getChatSessions, type GenieEvent } from "./genie/conversation";
-import { applyShoppingConstraints, readShoppingConstraints, type ShoppingCycleState } from "./shopping-constraints";
+import { applySearchFilters, type SearchFilters } from "./shopping-constraints";
 import { searchContextSchema, type DishDiscoveryInput } from "./dish-search";
 import { parseFollowUp, refineFilters, restaurantReply } from "./follow-up";
 import { randomUUID } from "node:crypto";
@@ -105,6 +104,7 @@ function inferCatalogCuisines(text: string): string[] {
 }
 
 const menuResultSchema = z.object({
+  totalDishes: z.number().optional(),
   verifiedRestaurant: restaurantSearchResultSchema.shape.restaurants.element.optional(),
   restaurant: z.object({ id: z.string(), name: z.string(), city: z.string(), isOpen: z.boolean() }),
   dishes: z.array(z.object({
@@ -152,8 +152,8 @@ function keepsIngredients(query: string, candidate: string) {
   return !ingredients || dishMatchesQuery(candidate, ingredients.join(" "));
 }
 
-export function parseCycleConstraints(text: string): Partial<ShoppingCycleState> {
-  const constraints: Partial<ShoppingCycleState> = {};
+export function parseCycleConstraints(text: string): Partial<SearchFilters> {
+  const constraints: Partial<SearchFilters> = {};
   const budgetLimit = parseExplicitBudget(text);
   if (budgetLimit !== undefined) constraints.budgetLimit = budgetLimit;
 
@@ -196,23 +196,6 @@ export function parseCycleConstraints(text: string): Partial<ShoppingCycleState>
   if (/\b(?:mild|less spicy|not spicy)\b/i.test(text)) constraints.spicy = false;
   else if (/\b(?:very spicy|extra spicy|spicy|hot)\b/i.test(text)) constraints.spicy = true;
   return constraints;
-}
-
-async function getShoppingCycleState(userId: string): Promise<ShoppingCycleState> {
-  const result = await query<{ constraints: unknown }>(
-    "SELECT constraints FROM user_shopping_state WHERE user_id = $1",
-    [userId],
-  );
-  return readShoppingConstraints(result.rows[0]?.constraints);
-}
-
-async function saveShoppingCycleState(userId: string, state: ShoppingCycleState): Promise<void> {
-  await query(
-    `INSERT INTO user_shopping_state (user_id, constraints, updated_at)
-     VALUES ($1, $2::jsonb, now())
-     ON CONFLICT (user_id) DO UPDATE SET constraints = EXCLUDED.constraints, updated_at = now()`,
-    [userId, JSON.stringify(state)],
-  );
 }
 
 function isNumericReply(text: string): boolean {
@@ -270,7 +253,7 @@ function getActiveSuggestions(messages: ChatMessage[], searchCity: string): Dish
       if (message.suggestionCity && !sameCity(message.suggestionCity, searchCity)) return;
       return message.suggestions;
     }
-    if (message.role === "user") {
+    if (!process.env.SARVAM_API_KEY && message.role === "user") {
       const text = message.content ?? "";
       const city = detectCityInText(text);
       if (startsOver(text) || (city && !sameCity(city, searchCity))) return;
@@ -349,7 +332,6 @@ async function confirmPendingOrder(
      WHERE id = $1 AND user_id = $2`,
     [sessionId, user.id],
   );
-  await query("UPDATE user_shopping_state SET constraints = '{}'::jsonb, updated_at = now() WHERE user_id = $1", [user.id]);
   return order;
 }
 
@@ -379,6 +361,7 @@ export async function confirmChatOrder(
     await saveMessage(sessionId, { role: "user", content: "Yes, place this order." });
     await saveMessage(sessionId, {
       role: "assistant",
+      resetDiscovery: true,
       content: `Your order is placed. Order ID: ${order.id}.`,
     });
     return order;
@@ -392,40 +375,31 @@ async function runGenieTurnUnlocked(
   emit: (event: GenieEvent) => void,
 ): Promise<void> {
   const startedAt = Date.now();
-  const explicitlyStartsOver = startsOver(input.text);
+  const explicitlyStartsOver = !process.env.SARVAM_API_KEY && startsOver(input.text);
   const { sessionId, session, previousMessages, message: userMessage } = await chatInput(input, user, explicitlyStartsOver);
   emit({ type: "session", sessionId });
   const searchCity = canonicalCity(user.city) ?? user.city;
   const hasSarvam = Boolean(process.env.SARVAM_API_KEY);
   const budgetFromText = hasSarvam ? undefined : parseExplicitBudget(input.text);
-  const previousCycle = await getShoppingCycleState(user.id);
+  const context = explicitlyStartsOver ? [] : previousMessages.slice(previousMessages.findLastIndex(m => m.resetDiscovery) + 1);
   const followUp = hasSarvam ? undefined : parseFollowUp(input.text);
-  const dishQuestion = /^(?:(?:is|are|does) (?:the|this|that|it|my)\b.*\b(?:spicy|have|contains?|allergens?|without|ingredients?|vegetarian|vegan|jain)\b|how spicy\b|what allergens\b)/i.test(input.text.trim());
-  const removal = input.text.trim().match(
+  const dishQuestion = !hasSarvam && /^(?:(?:is|are|does) (?:the|this|that|it|my)\b.*\b(?:spicy|have|contains?|allergens?|without|ingredients?|vegetarian|vegan|jain)\b|how spicy\b|what allergens\b)/i.test(input.text.trim());
+  const removal = hasSarvam ? null : input.text.trim().match(
     /^(?:(?:can|could|would) you )?(?:please )?(?:remove|delete|take out) (?:the )?(.+?)(?: from (?:my |the )?cart)?(?: please)?[.!?]*$/i,
   );
   const partialRemoval = removal?.[1] && /^(?:one|two|three|four|five|\d+)\b/i.test(removal[1]);
-  const activeSuggestions = explicitlyStartsOver ? undefined : getActiveSuggestions(previousMessages, searchCity);
+  const activeSuggestions = getActiveSuggestions(context, searchCity);
   const last = previousMessages.at(-1);
   const pending = last?.role === "assistant" ? last.cartEdit : undefined;
-  const applyEdit = /^apply change[.!]*$/i.test(input.text.trim());
+  const applyEdit = (!hasSarvam || !!pending) && /^apply change[.!]*$/i.test(input.text.trim());
   const detected = hasSarvam || dishQuestion || removal || applyEdit ? {} : parseCycleConstraints(input.text);
   if (followUp?.kind === "refine" && followUp.mild) detected.spicy = false;
-  const decision = hasSarvam && !applyEdit && !explicitlyStartsOver
-    ? await decidePreferences(input.text, previousCycle, signal)
-    : undefined;
-  let shoppingCycle: ShoppingCycleState = decision?.next ?? {
-    ...previousCycle,
-    ...detected,
-    allergens: [...new Set([...previousCycle.allergens, ...(detected.allergens ?? [])])],
-  };
+  const filters: SearchFilters = { allergens: [], ...detected };
   let cartBefore = (await executeCartTool("view_cart", {}, user)).cart;
-  const preferenceChanged = decision ? decision.next !== previousCycle : Object.keys(detected).length > 0;
-  if (preferenceChanged) await saveShoppingCycleState(user.id, shoppingCycle);
-  let effectiveUser = applyShoppingConstraints(user, shoppingCycle);
+  const effectiveUser = hasSarvam ? user : applySearchFilters(user, filters);
 
-  let promptTokens = decision?.promptTokens ?? 0;
-  let completionTokens = decision?.completionTokens ?? 0;
+  let promptTokens = 0;
+  let completionTokens = 0;
   const finishReply = async (text: string, toolCalls = 0, suggestions?: DishRecommendation[], cartEdit?: PendingCartEdit) => {
     await chatOutput(sessionId, searchCity, emit, text, suggestions, cartEdit);
     emit({ type: "metrics", toolCalls, promptTokens, completionTokens, latencyMs: Date.now() - startedAt });
@@ -458,8 +432,6 @@ async function runGenieTurnUnlocked(
 
   if (cartBefore.items.length > 0 && explicitlyStartsOver) {
     await abandonActiveCart(user.id);
-    shoppingCycle = { allergens: [] };
-    effectiveUser = applyShoppingConstraints(user, shoppingCycle);
     cartBefore = await viewCart(user.id);
   }
   if (!hasSarvam && !input.sessionId && !removal && cartBefore.items.length > 0) {
@@ -571,7 +543,7 @@ async function runGenieTurnUnlocked(
     return finishReply(question);
   }
 
-  const messages = [...previousMessages, userMessage];
+  const messages = [...context, userMessage];
   let toolCallCount = 0;
   let cartMutated = false;
   let previewCreated = false;
@@ -589,7 +561,7 @@ async function runGenieTurnUnlocked(
   let requestedDishQuery: string | undefined;
   let originalSearch: DishDiscoveryInput | undefined;
   let menuSearchCompleted = false;
-  const requestedBudget = shoppingCycle.budgetLimit;
+  const requestedBudget = filters.budgetLimit;
   const searchBudget = requestedBudget ?? user.budget;
   const priceCeiling = (maxPrice?: number) => Math.min(maxPrice ?? searchBudget, searchBudget);
   const blockedExactMatches = new Map<string, {
@@ -608,11 +580,11 @@ async function runGenieTurnUnlocked(
   };
   const violations = (dish: Pick<DishRecommendation, "price" | "etaMinutes" | "spiceLevel">) => {
     const reasons: string[] = [];
-    if (shoppingCycle.spicy !== undefined && shoppingCycle.spicy !== (dish.spiceLevel >= 3)) {
-      reasons.push(shoppingCycle.spicy ? "spicy only (levels 3–5)" : "mild only (levels 0–2)");
+    if (filters.spicy !== undefined && filters.spicy !== (dish.spiceLevel >= 3)) {
+      reasons.push(filters.spicy ? "spicy only (levels 3–5)" : "mild only (levels 0–2)");
     }
-    if (shoppingCycle.maxEtaMinutes !== undefined && dish.etaMinutes > shoppingCycle.maxEtaMinutes) {
-      reasons.push("delivery within " + shoppingCycle.maxEtaMinutes + " minutes");
+    if (filters.maxEtaMinutes !== undefined && dish.etaMinutes > filters.maxEtaMinutes) {
+      reasons.push("delivery within " + filters.maxEtaMinutes + " minutes");
     }
     if (dish.price > searchBudget) reasons.push("price up to ₹" + searchBudget);
     return reasons;
@@ -631,6 +603,7 @@ async function runGenieTurnUnlocked(
     blockedExactMatches.clear();
     requestedDishQuery = undefined;
     const excludedBy: Record<string, number> = {};
+    if (menu.totalDishes && menu.totalDishes > menu.dishes.length) excludedBy["menu request"] = menu.totalDishes - menu.dishes.length;
     for (const dish of menu.dishes) {
       const etaMinutes = restaurant.etaMinutes - restaurant.fastestPrepMinutes + dish.prepMinutes;
       const reasons = violations({ ...dish, etaMinutes });
@@ -644,23 +617,23 @@ async function runGenieTurnUnlocked(
         ...dish, restaurantId, restaurantName: restaurant.name, cuisine: restaurant.cuisine, etaMinutes,
       });
     }
-    filterSummary = { total: menu.dishes.length, eligible: recommendations.size, excludedBy };
+    filterSummary = { total: menu.totalDishes ?? menu.dishes.length, eligible: recommendations.size, excludedBy };
     return filterSummary;
   };
   const explainMenuFilters = () => {
     if (!menuRestaurant || !filterSummary) return undefined;
     const { total, eligible, excludedBy } = filterSummary;
-    const filters = [
+    const labels = [
       effectiveUser.diet + " diet",
       ...effectiveUser.allergens.map(a => "exclude " + a),
-      shoppingCycle.spicy === undefined ? null : shoppingCycle.spicy ? "spicy (3–5)" : "mild (0–2)",
+      filters.spicy === undefined ? null : filters.spicy ? "spicy (3–5)" : "mild (0–2)",
       "up to ₹" + searchBudget,
-      shoppingCycle.maxEtaMinutes === undefined ? null : "within " + shoppingCycle.maxEtaMinutes + " min",
+      filters.maxEtaMinutes === undefined ? null : "within " + filters.maxEtaMinutes + " min",
     ].filter(Boolean);
     const reasons = Object.entries(excludedBy).map(([reason, count]) => count + " × " + reason);
     return [
       eligible + " of " + total + " dishes at " + menuRestaurant.name + " match. I show up to three at a time.",
-      "Active filters: " + filters.join(", ") + ".",
+      "Active filters: " + labels.join(", ") + ".",
       reasons.length ? "Exclusions (can overlap): " + reasons.join("; ") : "",
     ].filter(Boolean).join("\n");
   };
@@ -693,8 +666,8 @@ async function runGenieTurnUnlocked(
       effectiveUser,
       requestedBudget,
       async (orderPreview) => {
-        if (shoppingCycle.maxEtaMinutes !== undefined && orderPreview.etaMinutes > shoppingCycle.maxEtaMinutes) {
-          throw new HttpError(409, `The cart ETA is ${orderPreview.etaMinutes} minutes, above your ${shoppingCycle.maxEtaMinutes}-minute limit.`);
+        if (filters.maxEtaMinutes !== undefined && orderPreview.etaMinutes > filters.maxEtaMinutes) {
+          throw new HttpError(409, `The cart ETA is ${orderPreview.etaMinutes} minutes, above your ${filters.maxEtaMinutes}-minute limit.`);
         }
         previewCreated = true;
         await query(
@@ -734,6 +707,9 @@ async function runGenieTurnUnlocked(
     const rankedSuggestions = getDishRecommendations(safeRecommendationPool, user.budget, recommendationBudget);
     const fallbackText = formatDishRecommendations(safeRecommendationPool, user.budget, recommendationBudget);
     const candidateText = modelContent?.trim();
+    if (hasSarvam && menuRestaurant && candidateText && !truncated) {
+      return { text: candidateText, suggestions: rankedSuggestions.length ? rankedSuggestions : undefined };
+    }
     const boldMarkers = candidateText?.match(/\*\*/g)?.length ?? 0;
     const codeMarkers = candidateText?.match(/`/g)?.length ?? 0;
     const lastLine = candidateText?.split("\n").map((line) => line.trim()).filter(Boolean).at(-1) ?? "";
@@ -770,7 +746,7 @@ async function runGenieTurnUnlocked(
     if (menuRestaurant && !rankedSuggestions.length) {
       text = explainMenuFilters() ?? text;
     }
-    if (shoppingCycle.vegan && rankedSuggestions.length) {
+    if (filters.vegan && rankedSuggestions.length) {
       text = "These vegetarian dishes have no listed dairy or egg. I can’t verify every ingredient is vegan.\n" +
         text.replace("Here are a few safe options:", "Here are the menu matches:");
     }
@@ -857,47 +833,33 @@ async function runGenieTurnUnlocked(
   // Continue past blocked pages without changing the diner's search.
   if (broadRequest) {
     const cuisines = catalogCuisineTypes.filter(c => requestedCuisines.includes(c));
-    let filters: DishDiscoveryInput = {
+    let searchInput: DishDiscoveryInput = {
       city: searchCity,
       cuisines: cuisines.length ? cuisines : [...catalogCuisineTypes],
       maxPrice: searchBudget,
       ...(effectiveUser.diet === "veg" || effectiveUser.diet === "jain"
         ? { vegetarian: true } : {}),
-      ...(shoppingCycle.spicy === undefined ? {} : { spicy: shoppingCycle.spicy }),
-      ...(shoppingCycle.maxEtaMinutes === undefined ? {} : { maxEtaMinutes: shoppingCycle.maxEtaMinutes }),
+      ...(filters.spicy === undefined ? {} : { spicy: filters.spicy }),
+      ...(filters.maxEtaMinutes === undefined ? {} : { maxEtaMinutes: filters.maxEtaMinutes }),
     };
     for (let page = 0; page < 6; page++) {
       toolCallCount++;
-      emit({ type: "tool_start", name: "search_dishes", arguments: filters });
-      const result = await executeAgentTool("search_dishes", filters, effectiveUser, requestedBudget);
+      emit({ type: "tool_start", name: "search_dishes", arguments: searchInput });
+      const result = await executeAgentTool("search_dishes", searchInput, effectiveUser, requestedBudget);
       emit({ type: "tool_result", name: "search_dishes", result, isError: false });
       await saveMessage(sessionId, { role: "tool", name: "search_dishes", tool_call_id: randomUUID(), content: JSON.stringify(result) });
       recordDishSearchResult(result);
       if (recommendations.size || typeof result.nextCursor !== "string") break;
-      filters = { ...filters, cursor: result.nextCursor };
+      searchInput = { ...searchInput, cursor: result.nextCursor };
     }
     const reply = buildRecommendationReply();
     return finishReply(reply.text, toolCallCount, reply.suggestions);
   }
 
-  if (decision?.intent === "explain_filters" && restaurantContext.menu) {
-    const { restaurant } = restaurantContext.menu;
-    const args = { restaurantId: restaurant.id };
-    emit({ type: "tool_start", name: "get_menu", arguments: args });
-    const result = await executeAgentTool("get_menu", args, effectiveUser);
-    result.filterSummary = recordMenuResult(menuResultSchema.parse(result), restaurant.id);
-    emit({ type: "tool_result", name: "get_menu", result, isError: false });
-    const explanation = explainMenuFilters();
-    if (explanation) return finishReply(explanation, 1);
-  }
-
   for await (const { response, tools, lastStep } of agentSteps(
     effectiveUser, signal, messages,
     () => [
-      systemPrompt(effectiveUser, shoppingCycle, searchCity),
-      decision?.intent === "compare_dishes" ? "Answer the comparison using displayed card data; do not run a new search." : "",
-      decision?.intent === "browse_restaurants" ? "List matching restaurants. Do not pick a restaurant or open any menu for this list request." : "",
-      preferenceChanged ? "This turn updated preferences. Refresh the menu with get_menu for choices at the active restaurant." : "",
+      systemPrompt(user, searchCity),
       "Current cart (verified, no need to read again): " + JSON.stringify(cartBefore),
       "Dishes shown to the diner: " + JSON.stringify(activeSuggestions ?? []),
       "Active restaurant from verified results: " + JSON.stringify(restaurantContext.selected ?? null),
@@ -956,21 +918,6 @@ async function runGenieTurnUnlocked(
       if (previewCreated || placementRequested) {
         await sendCartPreview();
       } else {
-        if (!menuSearchCompleted && restaurantContext.menu && !toolCallCount &&
-            previousCycle.spicy !== shoppingCycle.spicy) {
-          // Sarvam may reuse the earlier menu in prose. Refresh its data before
-          // presenting the newly filtered choices, even without a second tool call.
-          const restaurantId = restaurantContext.menu.restaurant.id;
-          const args = { restaurantId };
-          toolCallCount++;
-          emit({ type: "tool_start", name: "get_menu", arguments: args });
-          const result = await tools.call("get_menu", args);
-          result.filterSummary = recordMenuResult(menuResultSchema.parse(result), restaurantId);
-          result.verifiedRestaurant = restaurantContext.selected;
-          result.eligibleDishIds = [...recommendations.keys()];
-          emit({ type: "tool_result", name: "get_menu", result, isError: false });
-          await saveMessage(sessionId, { role: "tool", name: "get_menu", tool_call_id: randomUUID(), content: JSON.stringify(result) });
-        }
         if (!menuSearchCompleted) {
           const reply = response.finishReason === "length" ? undefined : response.message.content?.trim();
           if (!reply && cartRead) return finishReply(cartFacts(cartBefore), toolCallCount);
@@ -1048,12 +995,12 @@ async function runGenieTurnUnlocked(
               ...args,
               cuisines,
               maxPrice: priceCeiling(args.maxPrice),
-              ...(shoppingCycle.spicy === undefined ? {} : { spicy: shoppingCycle.spicy }),
+              ...(filters.spicy === undefined ? {} : { spicy: filters.spicy }),
               city: searchCity,
-              ...(shoppingCycle.maxEtaMinutes === undefined ? {} : {
+              ...(filters.maxEtaMinutes === undefined ? {} : {
                 maxEtaMinutes: typeof args.maxEtaMinutes === "number"
-                  ? Math.min(args.maxEtaMinutes, shoppingCycle.maxEtaMinutes)
-                  : shoppingCycle.maxEtaMinutes,
+                  ? Math.min(args.maxEtaMinutes, filters.maxEtaMinutes)
+                  : filters.maxEtaMinutes,
               }),
             };
             startTool();
@@ -1075,10 +1022,10 @@ async function runGenieTurnUnlocked(
               ...(matchedCuisine ? { cuisine: matchedCuisine } : {}),
               maxPrice: priceCeiling(args.maxPrice),
               city: searchCity,
-              ...(shoppingCycle.maxEtaMinutes === undefined ? {} : {
+              ...(filters.maxEtaMinutes === undefined ? {} : {
                 maxEtaMinutes: typeof args.maxEtaMinutes === "number"
-                  ? Math.min(args.maxEtaMinutes, shoppingCycle.maxEtaMinutes)
-                  : shoppingCycle.maxEtaMinutes,
+                  ? Math.min(args.maxEtaMinutes, filters.maxEtaMinutes)
+                  : filters.maxEtaMinutes,
               }),
             };
           }
@@ -1106,8 +1053,8 @@ async function runGenieTurnUnlocked(
           toolResult = await tools.call(toolName, parsedArguments, requestedBudget);
           if (toolName === "preview_order") {
             const preview = z.object({ confirmationId: z.string().uuid(), etaMinutes: z.number() }).passthrough().parse(toolResult);
-            if (shoppingCycle.maxEtaMinutes !== undefined && preview.etaMinutes > shoppingCycle.maxEtaMinutes) {
-              throw new HttpError(409, `The cart ETA is ${preview.etaMinutes} minutes, above your ${shoppingCycle.maxEtaMinutes}-minute limit.`);
+            if (filters.maxEtaMinutes !== undefined && preview.etaMinutes > filters.maxEtaMinutes) {
+              throw new HttpError(409, `The cart ETA is ${preview.etaMinutes} minutes, above your ${filters.maxEtaMinutes}-minute limit.`);
             }
             previewCreated = true;
             orderPreviewedInBatch = true;

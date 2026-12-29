@@ -4,7 +4,6 @@ import { quantityInput, resultingQuantity } from "./cart-edits";
 import { sarvamTools } from "./tool-specs";
 
 const db = vi.hoisted(() => ({ query: vi.fn(), view: vi.fn(), update: vi.fn() }));
-vi.mock("@/lib/genie/decide-preferences", () => ({ decidePreferences: async () => undefined }));
 vi.mock("./db", () => ({ query: db.query, withUserLock: (_: string, run: () => unknown) => run() }));
 vi.mock("./commerce", () => ({ viewCart: db.view, updateCartItemQuantity: db.update }));
 

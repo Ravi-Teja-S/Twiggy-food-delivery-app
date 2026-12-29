@@ -1,6 +1,6 @@
 import type { AuthenticatedUser } from "./types";
 
-export type ShoppingCycleState = {
+export type SearchFilters = {
   vegan?: boolean;
   budgetLimit?: number;
   allergens: string[];
@@ -9,11 +9,11 @@ export type ShoppingCycleState = {
   spicy?: boolean;
 };
 
-export function readShoppingConstraints(value: unknown): ShoppingCycleState {
+export function readShoppingConstraints(value: unknown): SearchFilters {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return { allergens: [] };
   }
-  const state = value as Partial<ShoppingCycleState>;
+  const state = value as Partial<SearchFilters>;
   return {
     ...(state.vegan === true ? { vegan: true } : {}),
     allergens: Array.isArray(state.allergens) ? state.allergens.filter((item): item is string => typeof item === "string") : [],
@@ -24,7 +24,7 @@ export function readShoppingConstraints(value: unknown): ShoppingCycleState {
   };
 }
 
-export function applyShoppingConstraints(user: AuthenticatedUser, state: ShoppingCycleState): AuthenticatedUser {
+export function applySearchFilters(user: AuthenticatedUser, state: SearchFilters): AuthenticatedUser {
   const dietRank = { nonveg: 0, eggetarian: 1, veg: 2, jain: 3 } as const;
   const cycleDiet = state.diet;
   const diet = cycleDiet && dietRank[cycleDiet] > dietRank[user.diet] ? cycleDiet : user.diet;
