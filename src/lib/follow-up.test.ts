@@ -223,14 +223,13 @@ it.each([
   try {
     const reply = await turn(text);
     expect(mocks.search.mock.calls[0]?.[1]).toMatchObject(args);
-    if (text.includes("Pune")) expect(mocks.search.mock.calls[0]?.[1].city).toBe("Pune");
-    if (text.includes("Bombay")) expect(mocks.search.mock.calls[0]?.[1].city).toBe("Mumbai");
+    expect(mocks.search.mock.calls[0]?.[1]).toMatchObject({ city: user.city, maxPrice: user.budget });
     expect(reply).toContain(name);
     expect(reply).toContain("Yaava dish beku?");
     expect(reply?.includes("similar dishes")).toBe(!exactMatch);
     const body = JSON.parse(fetchMock.mock.calls[0]?.[1].body);
     expect(body).toMatchObject({ parallel_tool_calls: false, stream_options: { include_usage: true } });
-    expect(body.messages[0].content).toContain("Rava Upma");
+    expect(body.messages[0].content).toContain("You are Twiggy");
     expect(fetchMock).toHaveBeenCalledTimes(2);
   } finally {
     vi.unstubAllGlobals();
