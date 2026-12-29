@@ -237,3 +237,38 @@ it.each([
     vi.unstubAllEnvs();
   }
 });
+
+it.each([
+  "Hey, how does this work?",
+  "I want to understand how delivery works",
+  "Can you explain the difference between those dosas?",
+  "something nice",
+  "నాకు సహాయం చేస్తావా?",
+  "more options",
+  "Can I start over without losing my cart?",
+  "How late can I cancel my order?",
+  "remove the thing I mentioned earlier",
+])("keeps Sarvam's conversational reply for %s without forcing a search", async text => {
+  history = [{ role: "assistant", content: "How can I help?" }];
+  if (text.includes("cart") || text.startsWith("remove")) {
+    mocks.cart.mockResolvedValue({ items: [{ ...dishes[0], quantity: 1 }] });
+  }
+  const content = "Would you like me to explain delivery times?";
+  const request = vi.fn().mockResolvedValue(new Response(
+    "data: " + JSON.stringify({ choices: [{ delta: { content } }] }) + "\n\n",
+  ));
+  vi.stubEnv("SARVAM_API_KEY", "test-only");
+  vi.stubGlobal("fetch", request);
+  try {
+    expect(await turn(text)).toBe(content);
+    expect(request).toHaveBeenCalledOnce();
+    expect(JSON.parse(request.mock.calls[0]![1].body).messages.slice(-2)).toEqual([
+      ...history, { role: "user", content: text },
+    ]);
+    expect(mocks.search).not.toHaveBeenCalled();
+    expect(mocks.update).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});

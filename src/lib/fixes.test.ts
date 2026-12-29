@@ -108,3 +108,41 @@ it("offers a cancel button only for orders that can still be cancelled", async (
   expect(seen).toContainEqual({ type: "cancel_request", orders: [{ id: "a", totalAmount: 100 }] });
   expect(sarvamTools.map(t => t.function.name)).toContain("cancel_order");
 });
+
+it("keeps the displayed dish through spice and price questions without saving a spice preference", async () => {
+  const suggestions = [0, 1].map(i => ({
+    id: "D" + i, name: i ? "Onion Dosa" : "Masala Dosa", restaurantName: "Cafe",
+    price: i ? 110 : 150, rating: 4, spiceLevel: i ? 1 : 3, etaMinutes: 25,
+  }));
+  const history = [{ message: { role: "assistant", content: "Options", suggestions } }];
+  mocks.cart.mockResolvedValue({ items: [] });
+  mocks.add.mockClear();
+  mocks.query.mockClear();
+  mocks.query.mockImplementation((sql: string, args: string[]) => {
+    if (sql.includes("INSERT INTO chat_messages")) history.unshift({ message: JSON.parse(args[1]!) });
+    return { rows: sql.includes("FROM chat_sessions") ? [{ id: "s" }] :
+      sql.includes("FROM chat_messages") ? [...history] : [] };
+  });
+  const responses = [
+    { content: "Onion Dosa is the least spicy." },
+    { content: "Two cost ₹220." },
+    { tool_calls: [{ index: 0, id: "add", function: {
+      name: "add_to_cart", arguments: JSON.stringify({ dishId: "D1", quantity: 2 }),
+    } }] },
+  ];
+  vi.stubEnv("SARVAM_API_KEY", "test-only");
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(
+    "data: " + JSON.stringify({ choices: [{ delta: responses.shift() }] }) + "\n\n",
+  )));
+  mocks.add.mockRejectedValueOnce(new Error("Stop before checkout"));
+  try {
+    await reply("Which of those is the least spicy?");
+    await reply("How much would two of that one cost?");
+    await reply("Add two of that one please");
+    expect(mocks.add).toHaveBeenCalledWith(expect.anything(), "D1", 2, undefined);
+    expect(mocks.query.mock.calls.some(([sql]) => sql.includes("INSERT INTO user_shopping_state"))).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
